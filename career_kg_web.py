@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import os
 from pathlib import Path
 from typing import Any
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -34,6 +35,11 @@ def create_app():
         "graph": None,
         "collection": None,
         "error": None,
+        "loading": False,
+        "started": False,
+        "ready": False,
+        "phase": "Connecting to the knowledge graph",
+        "transition_edges": 0,
         "transition_smoother": None,
         "transition_smoother_attempted": False,
         "transition_smoother_error": None,
@@ -45,23 +51,18 @@ def create_app():
         "sequential_ranking_error": None,
     }
     _resource_lock = threading.Lock()
+    _initialization_done = threading.Event()
     _smoother_lock = threading.Lock()
     _link_prediction_lock = threading.Lock()
     _sequential_ranking_lock = threading.Lock()
 
     def _load_resources() -> tuple:
-        if _cache["graph"] is None or _cache["collection"] is None:
-            with _resource_lock:
-                if _cache["graph"] is None:
-                    try:
-                        _cache["graph"] = load_graph_from_neo4j(settings)
-                    except RuntimeError as exc:
-                        _cache["error"] = str(exc)
-                if _cache["collection"] is None:
-                    try:
-                        _cache["collection"] = load_qdrant_collection(settings)
-                    except RuntimeError as exc:
-                        _cache["error"] = str(exc)
+        _start_loading()
+        # Vercel may suspend a function after its response. Keep the invocation
+        # active until this instance's initialization completes instead of
+        # relying on an unowned background thread between requests.
+        if os.getenv("VERCEL"):
+            _initialization_done.wait(timeout=240)
         return _cache["graph"], _cache["collection"]
 
     def _load_transition_smoother(G, collection):
@@ -131,6 +132,52 @@ def create_app():
                 _cache["sequential_ranking_attempted"] = True
         return _cache["sequential_ranking_runtime"]
 
+    def _initialize_resources():
+        try:
+            _cache["phase"] = "Loading the knowledge graph"
+            G = _cache["graph"]
+            if G is None:
+                G = load_graph_from_neo4j(settings)
+            _cache["transition_edges"] = sum(
+                1 for _, _, data in G.edges(data=True) if is_training_transition(data)
+            )
+            _cache["graph"] = G
+            _cache["phase"] = "Connecting to role vectors"
+            collection = _cache["collection"]
+            if collection is None:
+                collection = load_qdrant_collection(settings)
+            _cache["collection"] = collection
+            _cache["phase"] = "Preparing recommendations"
+            _load_transition_smoother(G, collection)
+            _load_link_prediction_runtime(G, collection)
+            _load_sequential_ranking_runtime()
+            _cache["ready"] = True
+            _cache["phase"] = "Ready"
+        except Exception as exc:
+            _cache["error"] = str(exc)
+            _cache["phase"] = "Could not initialize the application"
+            print(f"[career_kg_web] Initialization failed: {exc}", flush=True)
+        finally:
+            _cache["loading"] = False
+            _initialization_done.set()
+
+    def _start_loading(*, retry=False):
+        with _resource_lock:
+            if _cache["loading"] or (_cache["started"] and not retry):
+                return
+            if _cache["ready"]:
+                return
+            _initialization_done.clear()
+            _cache.update(started=True, loading=True, error=None)
+            threading.Thread(target=_initialize_resources, daemon=True, name="career-initialization").start()
+
+    @app.post("/api/retry")
+    def retry_initialization():
+        _start_loading(retry=True)
+        if os.getenv("VERCEL"):
+            _initialization_done.wait(timeout=240)
+        return {"loading": _cache["loading"], "ready": _cache["ready"]}
+
     @app.get("/health")
     def health():
         return {"status": "ok"}
@@ -143,7 +190,7 @@ def create_app():
     def graph_data():
         G, _ = _load_resources()
         if G is None:
-            return JSONResponse({"error": "Graph not loaded"}, status_code=503)
+            return JSONResponse({"error": _cache["error"] or "The knowledge graph is still loading.", "loading": _cache["loading"]}, status_code=503)
 
         # Sample the top-degree roles from each source
         onet_roles = sorted(
@@ -241,24 +288,19 @@ def create_app():
     @app.get("/api/status")
     def status():
         G, collection = _load_resources()
-        transition_smoother = _load_transition_smoother(G, collection)
-        link_prediction_runtime = _load_link_prediction_runtime(G, collection)
-        sequential_ranking_runtime = _load_sequential_ranking_runtime()
+        transition_smoother = _cache["transition_smoother"]
+        link_prediction_runtime = _cache["link_prediction_runtime"]
+        sequential_ranking_runtime = _cache["sequential_ranking_runtime"]
         return jsonify(
             {
-                "ready": G is not None and collection is not None,
+                "ready": _cache["ready"],
+                "loading": _cache["loading"],
+                "phase": _cache["phase"],
                 "graph_loaded": G is not None,
                 "qdrant_loaded": collection is not None,
                 "graph_nodes": G.number_of_nodes() if G else 0,
                 "graph_edges": G.number_of_edges() if G else 0,
-                "transition_edges": (
-                    sum(
-                        1
-                        for _, _, data in G.edges(data=True)
-                        if is_training_transition(data)
-                    )
-                    if G else 0
-                ),
+                "transition_edges": _cache["transition_edges"],
                 "transition_smoothing_enabled": settings.transition_smoothing_enabled,
                 "transition_smoothing_loaded": transition_smoother is not None,
                 "transition_smoothing_error": _cache["transition_smoother_error"],
@@ -299,13 +341,14 @@ def create_app():
         query = user_turns[-1].get("content", "").strip()
 
         G, collection = _load_resources()
-        if G is None or collection is None:
+        if not _cache["ready"]:
             return JSONResponse(
                 {
                     "status": "error",
                     "message": (
-                        "The knowledge graph is not ready. "
-                        f"Details: {_cache.get('error', 'unknown error')}"
+                        "The career advisor is still loading. Please try again shortly."
+                        if _cache["loading"] else
+                        "The career advisor could not start. Please retry the connection."
                     ),
                 }, status_code=503
             )
