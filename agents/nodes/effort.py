@@ -28,7 +28,7 @@ def effort_node(state: CareerAgentState, *, settings, G, transition_smoother=Non
     # so students (who have no current_role_id) still get effort scores.
     effective_source_id = current_role_id
     effort_source_label = "from_current_role"
-    if not effective_source_id and len(roles) >= 2:
+    if not effective_source_id and len(roles) >= 2 and not state.get("intent", {}).get("open_to_exploration"):
         effective_source_id = roles[0]["id"]
         effort_source_label = "relative"
 
