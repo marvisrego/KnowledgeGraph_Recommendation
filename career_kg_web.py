@@ -4,8 +4,12 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 
-# Ensure project root is on sys.path when called via gunicorn / vercel
+# Ensure project root is on sys.path when run directly.
 sys.path.insert(0, str(Path(__file__).parent))
 
 from config import Settings
@@ -19,22 +23,9 @@ from src.sequential_ranking import build_sequential_ranking_runtime
 
 
 def create_app():
-    flask = __import__("flask")
-    Flask = flask.Flask
-    jsonify = flask.jsonify
-    render_template = flask.render_template
-    request = flask.request
-
-    # Vercel serves the checked-in React build; frontend/public assets are copied
-    # into this directory by Vite so the graph viewer uses the same static root.
     _react_dist = Path(__file__).resolve().parent / "public_react"
-    app = Flask(
-        __name__,
-        template_folder="templates",
-        static_folder=str(_react_dist),
-        static_url_path="",
-    )
-    app.config["JSON_SORT_KEYS"] = False
+    app = FastAPI(title="Career Intelligence API")
+    jsonify = lambda value: value
 
     settings = Settings.from_env(Path(__file__).resolve().parent)
 
@@ -140,52 +131,19 @@ def create_app():
                 _cache["sequential_ranking_attempted"] = True
         return _cache["sequential_ranking_runtime"]
 
-    def _send_react_index():
-        # Vercel normalizes file timestamps. Same-size HTML builds can therefore
-        # share a metadata ETag despite pointing to different hashed assets.
-        response = flask.send_from_directory(
-            str(_react_dist), "index.html", conditional=False, etag=False,
-        )
-        response.headers["Cache-Control"] = "no-store"
-        return response
-
-    @app.before_request
-    def _frontend_html_cache_policy():
-        # Flask's existing static route also exposes the entrypoint directly.
-        if (
-            request.method in {"GET", "HEAD"}
-            and request.endpoint == "static"
-            and (request.view_args or {}).get("filename") == "index.html"
-        ):
-            return _send_react_index()
-
-    @app.get("/")
-    def index():
-        if _react_dist.exists():
-            return _send_react_index()
-        return jsonify({
-            "error": "Frontend build is missing. Run `npm run build` in frontend/.",
-        }), 503
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
 
     @app.get("/graph")
     def graph_view():
-        return render_template("graph.html")
-
-    # React SPA catch-all: serve index.html for all non-API, non-static routes
-    @app.get("/<path:path>")
-    def spa_catch_all(path: str):
-        if _react_dist.exists() and not path.startswith("api/"):
-            react_file = _react_dist / path
-            if react_file.exists() and react_file.is_file():
-                return flask.send_from_directory(str(_react_dist), path)
-            return _send_react_index()
-        return flask.abort(404)
+        return FileResponse(Path(__file__).resolve().parent / "templates" / "graph.html")
 
     @app.get("/api/graph-data")
     def graph_data():
         G, _ = _load_resources()
         if G is None:
-            return jsonify({"error": "Graph not loaded"}), 503
+            return JSONResponse({"error": "Graph not loaded"}, status_code=503)
 
         # Sample the top-degree roles from each source
         onet_roles = sorted(
@@ -328,30 +286,29 @@ def create_app():
         )
 
     @app.post("/api/chat")
-    def chat():
-        payload = request.get_json(silent=True) or {}
+    def chat(payload: dict = Body(default={})):
         messages = payload.get("messages") or []
 
         if not messages:
-            return jsonify({"status": "error", "message": "Please enter a question."}), 400
+            return JSONResponse({"status": "error", "message": "Please enter a question."}, status_code=400)
 
         # Extract the last user message as the active query
         user_turns = [m for m in messages if m.get("role") == "user"]
         if not user_turns:
-            return jsonify({"status": "error", "message": "No user message found."}), 400
+            return JSONResponse({"status": "error", "message": "No user message found."}, status_code=400)
         query = user_turns[-1].get("content", "").strip()
 
         G, collection = _load_resources()
         if G is None or collection is None:
-            return jsonify(
+            return JSONResponse(
                 {
                     "status": "error",
                     "message": (
                         "The knowledge graph is not ready. "
                         f"Details: {_cache.get('error', 'unknown error')}"
                     ),
-                }
-            ), 503
+                }, status_code=503
+            )
 
         try:
             transition_smoother = _load_transition_smoother(G, collection)
@@ -395,14 +352,33 @@ def create_app():
                 "metadata": result.get("metadata"),
             })
         except Exception as exc:
-            return jsonify({"status": "error", "message": str(exc)}), 500
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=500)
+
+    # Keep API routes ahead of the SPA fallback and serve assets with conditional caching.
+    static = StaticFiles(directory=str(_react_dist), check_dir=False)
+
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def frontend(path: str, request: Request):
+        if path == "api" or path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        if path and path != "index.html":
+            try:
+                return await static.get_response(path, request.scope)
+            except StarletteHTTPException as exc:
+                if exc.status_code != 404 or path.startswith("assets/"):
+                    raise
+        index = _react_dist / "index.html"
+        if not index.is_file():
+            return JSONResponse({"error": "Frontend build is missing. Run `npm run build` in frontend/."}, status_code=503)
+        content = index.read_bytes() if request.method == "GET" else b""
+        return Response(content, media_type="text/html", headers={"Cache-Control": "no-store"})
 
     return app
 
 
 def main() -> int:
-    app = create_app()
-    app.run(host="127.0.0.1", port=8001, debug=False)
+    import uvicorn
+    uvicorn.run("app:app", host="127.0.0.1", port=8001)
     return 0
 
 

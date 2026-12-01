@@ -2,7 +2,7 @@
 
 An evidence-led career-advising system for the thesis project. It combines an integrated O*NET/ESCO knowledge graph, train-only empirical career transitions, Qdrant semantic retrieval, LangGraph agent orchestration, and graph-grounded LLM generation.
 
-The deployed application is served from [Vercel](https://knowledge-graph-recommendation.vercel.app/). Its authoritative data stores are Neo4j AuraDB (knowledge graph) and Qdrant Cloud (role vectors); raw source data and generated local stores are not deployed.
+The existing deployment is served from [Vercel](https://knowledge-graph-recommendation.vercel.app/); the FastAPI version in this checkout is prepared for Render but has not yet been deployed there. Its authoritative data stores are Neo4j AuraDB (knowledge graph) and Qdrant Cloud (role vectors); raw source data and generated local stores are not deployed.
 
 ## Capabilities
 
@@ -13,7 +13,9 @@ The deployed application is served from [Vercel](https://knowledge-graph-recomme
 - Checks generated role/skill references against graph entities and returns typed evidence paths.
 - Exposes LightGBM-predicted links as explicitly virtual evidence; it never writes them back as observed graph relationships.
 
-## Current validated data layer
+## Historical data-layer snapshot
+
+These counts describe the previous databases, not the replacement databases. Verify the new stores after the rebuild before relying on these numbers.
 
 | Resource | Validated state |
 | --- | --- |
@@ -30,7 +32,7 @@ AuraDB may be paused by its provider. If `/api/status` reports `graph_loaded: fa
 Browser (React 19 / Vite)
   | GET /api/status, POST /api/chat, GET /api/graph-data
   v
-Flask application (app.py -> career_kg_web.py)
+FastAPI application (app.py -> career_kg_web.py)
   | lazy, lock-protected resource loading
   +-------------------------+-------------------------+
   |                         |                         |
@@ -48,7 +50,7 @@ NetworkX snapshot     Azure embedding queries   virtual edges only
             Structured career recommendation response
 ```
 
-`career_kg_web.py` reads the graph from AuraDB, exposes Qdrant through the retrieval adapter, and caches those read-only resources per process. The committed React production bundle lives in `public_react/` and is served by Flask/Vercel. HTML entry points have `Cache-Control: no-store` to prevent cached HTML from referencing obsolete hashed assets; JavaScript and CSS retain normal static-asset caching.
+`career_kg_web.py` reads the graph from AuraDB, exposes Qdrant through the retrieval adapter, and caches those read-only resources per process. The committed React production bundle lives in `public_react/` and is served by FastAPI. HTML entry points have `Cache-Control: no-store` to prevent cached HTML from referencing obsolete hashed assets; JavaScript and CSS retain conditional caching.
 
 ### Data lifecycle
 
@@ -59,7 +61,7 @@ O*NET + ESCO + Karrierewege training split
   -> role embeddings and Qdrant collection
   -> held-out validation/test evaluation
   -> Neo4j AuraDB upload and round-trip validation
-  -> Vercel runtime: Aura snapshot + Qdrant retrieval + agents
+  -> FastAPI runtime: Aura snapshot + Qdrant retrieval + agents
 ```
 
 The rebuild validates allowed node/edge types, normalized labels, finite weights, no self/duplicate/held-out transition evidence, cloud counts, representative Cypher queries, deterministic vector retrieval, and similarity search. `Data/` is ignored but retained locally because it is required for a reproducible full rebuild. Local `graph/` and `index/` runtime stores are not authoritative and are excluded from Vercel.
@@ -217,7 +219,7 @@ Set-Location ..
 .\.venv\Scripts\python.exe career_kg_web.py
 ```
 
-Open `http://127.0.0.1:8001`. For hot reload, run `npm.cmd run dev` from `frontend/` while Flask runs on port 8001.
+Open `http://127.0.0.1:8001`. For frontend hot reload, run `npm.cmd run dev` from `frontend/` while FastAPI runs on port 8001.
 
 Create an uncommitted `.env` file; never commit or print credentials.
 
@@ -246,7 +248,7 @@ npm.cmd run lint
 Set-Location ..
 
 git diff --check
-curl.exe --silent --show-error https://knowledge-graph-recommendation.vercel.app/api/status
+curl.exe --silent --show-error http://127.0.0.1:8001/health
 ```
 
 The known `react(set-state-in-effect)` warning in `PipelineIndicator.tsx` is pre-existing and non-blocking when lint otherwise succeeds.
@@ -277,15 +279,16 @@ Use the same `--output-dir` for preparation and publication if you override the 
 
 Required repository secrets: `KG_URI`, `KG_USER`, `KG_PASS`, `KG_ID`, `VECTOR_ENDPOINT`, and `VECTOR_PASS`. `NEO4J_DATABASE` is optional, and `QDRANT_COLLECTION` is an optional repository variable. The workflow must exist on the default branch for GitHub to offer **Run workflow**; use `target_branch=dev` for the update PR. It never writes predicted relationships to AuraDB.
 
-## Vercel deployment
+## Render deployment
 
-`app.py` is the Vercel entry point. `vercel.json` packages Flask templates, `public_react/`, and the portable model; it excludes raw data, tests, evaluation output, local graph/vector stores, and training-only dependencies. Configure the same model and cloud variables in Vercel for the intended Preview/Production targets. The function has a 300-second maximum duration for cold starts and model calls. Do not run database rebuilds during a Vercel build or request.
+Create a Render Python web service from this repository and select the intended branch. The included `render.yaml` defines `pip install -r requirements.txt`, `uvicorn app:app --host 0.0.0.0 --port $PORT`, and `/health`. Set Python to 3.13 and configure the model and database environment variables listed above in the Render dashboard; do not commit credentials. The checked-in React bundle is served by the same service. `/health` checks that the process responds; `/api/status` loads resources and reports database readiness. Run a real chat and graph-view smoke test after the databases are populated. Do not run database rebuilds during a Render build or request. Choose an instance with sufficient RAM for the in-memory graph; each worker maintains its own copy.
 
 ## Repository map
 
 ```text
-app.py                         Vercel entry point
-career_kg_web.py               Flask routes and lazy cloud-resource loading
+app.py                         ASGI entry point
+career_kg_web.py               FastAPI routes and lazy cloud-resource loading
+render.yaml                    Render web-service configuration
 config.py                      Environment-backed settings
 rebuild_databases.py           Controlled cloud rebuild command
 train_link_prediction_cloud.py Fully online LightGBM trainer

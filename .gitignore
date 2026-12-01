@@ -41,13 +41,10 @@ docs/
 # --- Project records and planning docs (local only) ---
 ARCHITECTURE.md
 ARCHITECTURE.html
-novelty.md
-Writing/
 skills-lock.json
 server.log
 
 # --- Claude / agent tooling (local only) ---
-.agents/
 .claude/
 ~/
 
@@ -58,3 +55,5 @@ Thumbs.db
 # --- Removed legacy ---
 CODE/
 static/
+# Added by code-review-graph
+.code-review-graph/
