@@ -39,6 +39,16 @@ def _route_after_traversal(state: CareerAgentState) -> str:
     return "effort" if state.get("has_context", True) else "explore"
 
 
+def _route_after_ranking(state: CareerAgentState) -> str:
+    return "exploration_options" if state.get("intent", {}).get("open_to_exploration") is True else "qualification"
+
+
+def _exploration_options(state: CareerAgentState, *, G, **kwargs) -> dict[str, Any]:
+    from src.inference_pipeline import build_exploration_response
+    result = build_exploration_response(state.get("anchor_ids", []), state.get("ranked_candidates", []), G)
+    return {"response": result["message"], "path_data": result["path"]}
+
+
 def _build_explore(state: CareerAgentState, *, G, **kwargs) -> dict[str, Any]:
     """Build explore data for partial-context responses."""
     from src.inference_pipeline import _build_explore_data
@@ -90,6 +100,7 @@ def build_career_graph(
     faithfulness = partial(faithfulness_node, G=G)
     explanation = partial(explanation_node, G=G)
     explore = partial(_build_explore, G=G)
+    exploration_options = partial(_exploration_options, G=G)
 
     # Build the state graph
     workflow = StateGraph(CareerAgentState)
@@ -109,6 +120,7 @@ def build_career_graph(
     workflow.add_node("explanation", explanation)
     workflow.add_node("explore", explore)
     workflow.add_node("clarify", explore)
+    workflow.add_node("exploration_options", exploration_options)
 
     # Set entry point
     workflow.set_entry_point("intent")
@@ -121,7 +133,7 @@ def build_career_graph(
 
     # Full context path
     workflow.add_edge("retrieval", "ranking")
-    workflow.add_edge("ranking", "qualification")
+    workflow.add_conditional_edges("ranking", _route_after_ranking, {"qualification": "qualification", "exploration_options": "exploration_options"})
     workflow.add_edge("qualification", "traversal")
     workflow.add_conditional_edges("traversal", _route_after_traversal, {
         "effort": "effort",
@@ -138,6 +150,7 @@ def build_career_graph(
     # Partial context path
     workflow.add_edge("explore", END)
     workflow.add_edge("clarify", END)
+    workflow.add_edge("exploration_options", END)
 
     return workflow.compile()
 

@@ -13,6 +13,7 @@ class CareerAgentState(TypedDict, total=False):
     """
     # Input
     query: str
+    retrieval_query: str
     messages: list[dict[str, str]]
 
     # Intent routing

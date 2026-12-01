@@ -31,8 +31,9 @@ def retrieval_node(
     messages = state.get("messages", [])
 
     # Resolve skills and current role
-    from src.inference_pipeline import _user_authored_texts
+    from src.inference_pipeline import _user_authored_texts, _retrieval_query
     user_texts = _user_authored_texts(query, messages)
+    search_query = _retrieval_query(query, messages)
     router_skills = intent.get("skills", [])
     if isinstance(router_skills, str):
         router_skills = [router_skills]
@@ -69,7 +70,7 @@ def retrieval_node(
     }
 
     candidates = hybrid_retrieve(
-        query,
+        search_query,
         collection,
         skill_evidence["skill_ids"],
         current_role_id,
@@ -83,6 +84,7 @@ def retrieval_node(
 
     return {
         "candidates": candidates,
+        "retrieval_query": search_query,
         "skill_evidence": skill_evidence,
         "current_role_id": current_role_id,
         "history_role_ids": history_role_ids,

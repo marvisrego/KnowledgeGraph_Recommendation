@@ -159,18 +159,18 @@ SUFFICIENT CONTEXT RULES:
 For a STUDENT, sufficient context requires ALL of:
   1. Their degree subject or field of study.
   2. At least one skill, tool, or area of interest.
-  3. A career goal or direction they want to explore.
+  3. Either a career goal, or an explicit statement that they are unsure or open to exploring options.
 
 For a PROFESSIONAL, sufficient context requires ALL of:
   1. Their current or most recent job role/title.
   2. Their key skills or domain (at least one specific skill or technology).
-  3. What they want to do next — switch roles, upskill, change industry, or get promoted.
+  3. Either a direction they want next, or an explicit statement that they are unsure or open to exploring options.
 
 INSUFFICIENT — always ask follow-up questions for:
 - Vague phrases with no background: "help me change career", "what job should I do", "I want a new job", "I want to work in tech"
-- Background only with no goal: "I am a teacher", "I studied biology"
+- Background alone with no skills or interests: "I am a teacher", "I studied biology"
 - Goal only with no background: "I want to be a data scientist"
-- Any message that does not clearly establish BOTH background AND goal.
+- A background and skill without a stated direction: ask one question about interests or preferred work. If they answer that they are unsure or open to anything, do not ask again; explore roles based on their background and skills.
 
 ---
 EXTRACTION RULES:
@@ -185,8 +185,23 @@ RESPONSE FORMAT — pure JSON only, no markdown, no code fences. Always include
 current_role, career_history, skills, and career_goal:
 
 Return {"has_context": boolean, "user_type": "student|professional|unknown",
-"current_role": "", "career_history": [], "skills": [], "career_goal": "",
+"current_role": "", "background": "", "career_history": [], "skills": [], "career_goal": "",
+"open_to_exploration": boolean,
 "followup_questions": ""} with values grounded in user messages.
+
+background is the user's explicitly stated occupation, degree, or field of study, not a skill alone.
+Set open_to_exploration true only when the user explicitly says they are unsure,
+have no preference, or are open to exploring different roles; never infer this
+from assistant messages. Keep career_goal empty when no specific goal is stated.
+If the user later chooses a specific role or asks for details about one, even
+with wording such as "tell me more about ...", that new focus supersedes
+earlier openness: set open_to_exploration false, set career_goal to that
+explicitly mentioned role, and set has_context true if background and a skill
+are available. A request for details is a research focus, not proof that the
+user has committed to pursuing that role.
+If background and at least one explicit skill or interest are given and the
+user is open to exploration, set has_context true so the advisor can suggest
+relevant graph-backed roles. Do not insist on a specific goal or fabricate one.
 
 When context is incomplete, write a natural, specific response that briefly
 acknowledges what the user has already shared and asks ONE useful question
@@ -194,7 +209,8 @@ about the most important missing information. Do not ask for facts already
 provided in earlier messages. Do not repeat a previous unanswered question
 verbatim; consider the latest message and adapt. If the user wants help
 exploring and is undecided about a role, do not demand a specific job title:
-ask about interests or preferred work instead. Do not recommend roles yet.
+ask about interests or preferred work instead. Once they say they are unsure or
+open to anything and have supplied background and a skill, recommend options.
 Never treat suggestions in assistant messages as facts supplied by the user.
 The followup_questions field MUST be a nonempty question if has_context is false.
 """.strip()
@@ -245,11 +261,27 @@ def route_intent(query: str, settings: "Settings", history: list[dict] | None = 
         intent = json.loads(raw)
         if not isinstance(intent, dict) or not isinstance(intent.get("has_context"), bool):
             return _clarification_intent("I couldn't understand that reliably. Could you rephrase what kind of career help you're looking for?")
+        skills = intent.get("skills")
+        has_skills = isinstance(skills, list) and any(isinstance(s, str) and s.strip() for s in skills)
+        background = str(intent.get("background") or intent.get("current_role") or "").strip()
+        user_text = "\n".join(_user_authored_texts(query, history))
+        explicit_openness = bool(re.search(
+            r"\b(?:open\s+to|open[- ]minded|anything|(?:any|all)\s+(?:roles?|careers?|fields?|options?|opportunities)|explor(?:e|ing)\s+(?:different\s+)?(?:roles?|careers?|options?)|not\s+sure|unsure|undecided|no\s+idea|no\s+preference|don['’]?t\s+know|do\s+not\s+know|haven['’]?t\s+decided|have\s+not\s+decided|whatever|flexible|surprise\s+me)\b",
+            user_text, flags=re.IGNORECASE,
+        ))
+        unconfirmed_exploration = intent.get("open_to_exploration") is True and not explicit_openness
+        exploration = intent.get("open_to_exploration") is True and explicit_openness
+        intent["open_to_exploration"] = exploration
+        if unconfirmed_exploration:
+            intent["has_context"] = False
+            intent["followup_questions"] = "What kinds of work interest you, or would you prefer to explore a range of roles?"
+        if exploration and background and has_skills and intent.get("user_type") in ("student", "professional"):
+            intent["has_context"] = True
         if intent["has_context"]:
-            skills = intent.get("skills")
             if (intent.get("user_type") not in ("student", "professional")
-                or not isinstance(skills, list) or not any(isinstance(s, str) and s.strip() for s in skills)
-                or not isinstance(intent.get("career_goal"), str) or not intent["career_goal"].strip()
+                or not has_skills
+                or (not exploration and (not isinstance(intent.get("career_goal"), str) or not intent["career_goal"].strip()))
+                or (exploration and not background)
                 or (intent["user_type"] == "professional" and not str(intent.get("current_role") or "").strip())):
                 if not isinstance(skills, list) or not any(isinstance(s, str) and s.strip() for s in skills):
                     question = "What skills, tools, or types of work do you most enjoy?"
@@ -330,6 +362,42 @@ def _user_authored_texts(query: str, history: list[dict] | None) -> list[str]:
     if not texts or texts[-1].strip() != query.strip():
         texts.append(query)
     return texts
+
+
+def _retrieval_query(query: str, history: list[dict] | None) -> str:
+    """Search using the user's own context, including earlier conversation turns."""
+    return "\n".join(_user_authored_texts(query, history))[-4000:]
+
+
+def apply_explicit_role_focus(intent: dict, query: str, G: nx.MultiDiGraph, *, settings=None, history: list[dict] | None = None) -> dict:
+    """Recognize a user's explicit graph role choice after broad exploration."""
+    focus = re.sub(r"^\s*(?:tell me (?:more )?about|what about|i(?:'m| am) interested in|i(?:'d| would) like to explore|explore)\s+", "", query, flags=re.IGNORECASE).strip(" .?!\"'")
+    focus = re.sub(r"^(?:the\s+)?(?:role|career|job)\s+(?:of|as)\s+", "", focus, flags=re.IGNORECASE).strip()
+    if not focus or len(focus) > 120:
+        return intent
+    for node_id, data in G.nodes(data=True):
+        title = str(data.get("title") or "").strip()
+        if data.get("type") == "role" and title.casefold() == focus.casefold():
+            result = dict(intent)
+            background = str(result.get("background") or result.get("current_role") or "").strip()
+            skills = result.get("skills")
+            has_skills = isinstance(skills, list) and any(isinstance(s, str) and s.strip() for s in skills)
+            earlier = _user_authored_texts(query, history)[:-1]
+            if settings is not None and earlier and (not background or not has_skills or result.get("user_type") not in ("student", "professional")):
+                try:
+                    prior = route_intent("\n".join(earlier), settings)
+                    for key in ("background", "current_role", "skills", "career_history", "user_type"):
+                        if not result.get(key) or (key == "user_type" and result[key] == "unknown"):
+                            result[key] = prior.get(key)
+                except RuntimeError:
+                    pass
+            background = str(result.get("background") or result.get("current_role") or "").strip()
+            skills = result.get("skills")
+            if (background and isinstance(skills, list) and any(isinstance(s, str) and s.strip() for s in skills)
+                and result.get("user_type") in ("student", "professional")):
+                return {**result, "has_context": True, "open_to_exploration": False, "career_goal": title, "focus_role_id": str(node_id)}
+            return result
+    return intent
 
 
 def filter_candidates_to_graph(candidates: list[dict], G: nx.Graph) -> list[dict]:
@@ -414,6 +482,8 @@ def rerank_candidates(
     query: str,
     candidates: list[dict],
     settings: "Settings",
+    *,
+    top_n: int | None = None,
 ) -> list[dict]:
     """Return the top candidates by score from the configured reranker."""
     if not candidates:
@@ -424,6 +494,7 @@ def rerank_candidates(
             "Add it to your .env file."
         )
 
+    result_limit = top_n if top_n is not None else settings.rerank_top_n
     documents = [c["document"] for c in candidates]
     model = settings.cohere_rerank_model
     headers = {"Content-Type": "application/json"}
@@ -434,7 +505,7 @@ def rerank_candidates(
         rankings_key, score_key = "rankings", "logit"
     else:
         headers["api-key"] = settings.cohere_rerank_api_key
-        payload.update(query=query, documents=documents, top_n=settings.rerank_top_n)
+        payload.update(query=query, documents=documents, top_n=result_limit)
         rankings_key, score_key = "results", "relevance_score"
 
     result = _post_json(settings.cohere_rerank_endpoint, payload, headers, timeout=60)
@@ -444,10 +515,21 @@ def rerank_candidates(
             key=lambda row: row[score_key],
             reverse=True,
         )
-        return [
-            {**candidates[row["index"]], "rerank_score": row[score_key]}
-            for row in ranked[:settings.rerank_top_n]
-        ]
+        results = []
+        seen = set()
+        for row in ranked:
+            index = row["index"]
+            if index in seen:
+                continue
+            seen.add(index)
+            results.append({**candidates[index], "rerank_score": row[score_key]})
+            if len(results) >= result_limit:
+                break
+        if top_n is not None:
+            # Some providers return only a subset of passages. Preserve the
+            # rest of the retrieved options in their original order.
+            results.extend(candidate for index, candidate in enumerate(candidates) if index not in seen)
+        return results[:result_limit]
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("[inference_pipeline] Unexpected reranker response shape") from exc
 
@@ -626,6 +708,7 @@ def generate_response(
     settings: "Settings",
     user_type: str = "professional",
     history: list[dict] | None = None,
+    exploratory: bool = False,
 ) -> str:
     """Generate a grounded career recommendation from graph triples."""
     system_prompt = (
@@ -633,6 +716,8 @@ def generate_response(
         if user_type == "student"
         else _GENERATION_SYSTEM_PROMPT_PROFESSIONAL
     )
+    if exploratory:
+        system_prompt += "\nThe user has not selected a specific destination. Present the roles as exploratory options based on their stated background and skills, not as a settled goal. Do not claim this short ranked list includes every eligible role."
     context = _build_context_block(anchor_ids, triples, G)
 
     # Build messages: system + prior conversation turns + final user message with graph context
@@ -883,6 +968,34 @@ def _build_path_data(
     }
 
 
+def build_exploration_response(anchor_ids: list[str], candidates: list[dict], G: nx.MultiDiGraph) -> dict:
+    """Return the retrieved options without inventing a goal or transition."""
+    path = _build_path_data(anchor_ids, [], G, ranked_candidates=candidates)
+    path["ordering"] = "retrieval_relevance"
+    roles = path["roles"]
+    if not roles:
+        message = "I couldn't find matching roles in the career graph. Could you share another skill or area of interest?"
+    else:
+        examples = ", ".join(f"**{role['title']}**" for role in roles[:3])
+        message = (f"Based on the background and skills you shared, here are {len(roles)} roles to explore, "
+                   f"including {examples}. These are ranked starting points from the career graph, "
+                   "not a complete list of every possible career. Choose any that interest you and we can look at the skills and next steps together.")
+    return {"message": message, "path": path}
+
+
+def ensure_focused_candidate(candidates: list[dict], all_candidates: list[dict], focus_role_id: str | None, G: nx.MultiDiGraph, limit: int) -> list[dict]:
+    """Keep a user-selected graph role available even if reranking omitted it."""
+    if not focus_role_id or not G.has_node(focus_role_id):
+        return candidates
+    if any(str(item.get("id")) == focus_role_id for item in candidates):
+        return candidates
+    selected = next((item for item in all_candidates if str(item.get("id")) == focus_role_id), None)
+    if selected is None:
+        from src.hybrid_retrieval import _role_candidate
+        selected = _role_candidate(focus_role_id, G, source="user_selected", retrieval_sources=["user_selected"])
+    return [selected, *candidates[:max(0, limit - 1)]]
+
+
 # ---------------------------------------------------------------------------
 # Top-level entry point
 # ---------------------------------------------------------------------------
@@ -907,6 +1020,7 @@ def run_query(
     except RuntimeError:
         intent = _clarification_intent("I'm having trouble understanding your request right now. Please try again shortly.")
 
+    intent = apply_explicit_role_focus(intent, query, G, settings=settings, history=history)
     if not intent.get("has_context", False):
         return {"message": intent.get("followup_questions") or _clarification_intent()["followup_questions"],
                 "courses": [], "path": {}, "explore": {}, "evidence": {}}
@@ -972,8 +1086,9 @@ def run_query(
     # 2. Hybrid retrieval (always run — even for partial context)
     from src.hybrid_retrieval import hybrid_retrieve
 
+    search_query = _retrieval_query(query, history)
     candidates = hybrid_retrieve(
-        query,
+        search_query,
         collection,
         skill_evidence["skill_ids"],
         current_role_id,
@@ -985,16 +1100,23 @@ def run_query(
         history_role_ids=history_role_ids,
     )
 
-    if not candidates:
+    if not candidates and not intent.get("focus_role_id"):
         return {"message": "No matching roles were found in the knowledge base for your query.", "courses": [], "path": {}, "explore": {}, "evidence": public_evidence}
 
     # 3. Reranking
     try:
-        top_candidates = rerank_candidates(query, candidates, settings)
+        if intent.get("open_to_exploration") is True:
+            top_candidates = rerank_candidates(search_query, candidates, settings, top_n=len(candidates))
+        else:
+            top_candidates = rerank_candidates(search_query, candidates, settings)
     except RuntimeError as exc:
         print(f"[inference_pipeline] Reranking failed (using top retrieval results): {exc}")
-        top_candidates = candidates[: settings.rerank_top_n]
+        top_candidates = candidates if intent.get("open_to_exploration") is True else candidates[: settings.rerank_top_n]
 
+    focus_role_id = intent.get("focus_role_id")
+    top_candidates = ensure_focused_candidate(top_candidates, candidates, focus_role_id, G, settings.rerank_top_n)
+
+    retrieval_order = {str(candidate["id"]): index for index, candidate in enumerate(top_candidates)}
     top_candidates = rank_roles_by_gap(
         skill_evidence["skill_ids"],
         top_candidates,
@@ -1002,8 +1124,16 @@ def run_query(
         current_role_id=current_role_id,
         onet_importance_threshold=settings.onet_importance_threshold,
     )
+    if intent.get("open_to_exploration") is True:
+        top_candidates.sort(key=lambda candidate: retrieval_order[str(candidate["id"])])
+    elif focus_role_id:
+        top_candidates.sort(key=lambda candidate: str(candidate["id"]) != focus_role_id)
 
     anchor_ids = [c["id"] for c in top_candidates]
+
+    if intent.get("open_to_exploration") is True:
+        options = build_exploration_response(anchor_ids, top_candidates, G)
+        return {**options, "courses": [], "explore": {}, "evidence": public_evidence}
 
     # 4. Graph traversal
     try:
@@ -1067,7 +1197,7 @@ def run_query(
 
     # 5. Generation
     try:
-        response = generate_response(query, anchor_ids, triples, G, settings, user_type, history=history)
+        response = generate_response(query, anchor_ids, triples, G, settings, user_type, history=history, exploratory=intent.get("open_to_exploration") is True)
     except RuntimeError as exc:
         return {"message": f"I encountered an error generating a response: {exc}", "courses": [], "path": {}, "explore": {}, "evidence": public_evidence}
 
@@ -1087,7 +1217,7 @@ def run_query(
         # (covers student users and professionals whose role title could not be resolved).
         effective_source_id = current_role_id
         effort_source_label = "from_current_role"
-        if not effective_source_id and len(roles) >= 2:
+        if not effective_source_id and len(roles) >= 2 and not intent.get("open_to_exploration"):
             effective_source_id = roles[0]["id"]
             effort_source_label = "relative"
 
