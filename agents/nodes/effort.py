@@ -61,12 +61,6 @@ def effort_node(state: CareerAgentState, *, settings, G, transition_smoother=Non
             except Exception as exc:
                 print(f"[effort_node] Skipping effort for {target_id}: {exc}")
 
-    # Re-sort roles by effort ascending so the frontend shows easiest transitions first.
-    # Roles without a score (no source role matched) sort to the end.
-    path_data["roles"].sort(
-        key=lambda r: (r.get("effort_score") is None, r.get("effort_score", 999))
-    )
-
     return {
         "path_data": path_data,
         "metadata": {**state.get("metadata", {}), "effort_ms": int((time.time() - t0) * 1000)},

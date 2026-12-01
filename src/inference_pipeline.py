@@ -57,12 +57,18 @@ def _post_json(url: str, payload: dict, headers: dict, timeout: int = 60) -> dic
 
 def _read_chat_stream(response) -> str:
     parts: list[str] = []
+    truncated = False
     for line in response:
         if not line.startswith(b"data:"):
             continue
         event = line.removeprefix(b"data:").strip()
         if event == b"[DONE]":
-            return "".join(parts).strip()
+            if truncated:
+                raise RuntimeError("[inference_pipeline] Chat response exceeded its token limit")
+            answer = "".join(parts)
+            if answer.count("<think>") != answer.count("</think>"):
+                raise RuntimeError("[inference_pipeline] Incomplete reasoning response")
+            return re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip()
         if not event:
             continue
         try:
@@ -72,13 +78,15 @@ def _read_chat_stream(response) -> str:
         if chunk.get("error"):
             raise RuntimeError("[inference_pipeline] Chat endpoint returned a stream error")
         for choice in chunk.get("choices", []):
+            if choice.get("finish_reason") == "length":
+                truncated = True
             content = (choice.get("delta") or {}).get("content")
             if isinstance(content, str):
                 parts.append(content)
     raise RuntimeError("[inference_pipeline] Chat stream ended before completion")
 
 
-def _call_chat(messages: list[dict], settings: "Settings", max_tokens: int = 1000) -> str:
+def _call_chat(messages: list[dict], settings: "Settings", max_tokens: int = 1000, *, thinking: bool = False) -> str:
     """Call the configured Responses or Chat Completions endpoint."""
     if not settings.chat_model_api_key:
         raise RuntimeError(
@@ -93,13 +101,22 @@ def _call_chat(messages: list[dict], settings: "Settings", max_tokens: int = 100
         headers["Authorization"] = f"Bearer {settings.chat_model_api_key}"
         payload.update(messages=messages, max_tokens=max_tokens, stream=False)
         if settings.chat_model == _NVIDIA_LIGHTNING_MODEL:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
-        if settings.chat_model == _NVIDIA_MISTRAL_MODEL:
+            payload["chat_template_kwargs"] = {"enable_thinking": thinking}
+            if thinking:
+                payload["thinking_token_budget"] = 256
+        if settings.chat_model in {_NVIDIA_MISTRAL_MODEL, _NVIDIA_LIGHTNING_MODEL}:
             headers["Accept"] = "text/event-stream"
             payload["stream"] = True
-            with _post(endpoint, payload, headers, timeout=120) as response:
-                answer = _read_chat_stream(response)
+            try:
+                with _post(endpoint, payload, headers, timeout=35 if thinking else 45) as response:
+                    answer = _read_chat_stream(response)
+            except RuntimeError:
+                if settings.chat_model == _NVIDIA_LIGHTNING_MODEL and thinking:
+                    return _call_chat(messages, settings, max_tokens=1500, thinking=False)
+                raise
             if not answer:
+                if settings.chat_model == _NVIDIA_LIGHTNING_MODEL and thinking:
+                    return _call_chat(messages, settings, max_tokens=1500, thinking=False)
                 raise RuntimeError("[inference_pipeline] Chat model returned no answer")
             return answer
     else:
@@ -167,17 +184,19 @@ EXTRACTION RULES:
 RESPONSE FORMAT — pure JSON only, no markdown, no code fences. Always include
 current_role, career_history, skills, and career_goal:
 
-If user type is UNKNOWN (cannot tell if student or professional):
-{"has_context": false, "user_type": "unknown", "current_role": "", "career_history": [], "skills": [], "career_goal": "", "followup_questions": "Are you currently a student or a working professional?\nWhat is your current role or field of study?\nWhat kind of career guidance are you looking for?"}
+Return {"has_context": boolean, "user_type": "student|professional|unknown",
+"current_role": "", "career_history": [], "skills": [], "career_goal": "",
+"followup_questions": ""} with values grounded in user messages.
 
-If user type is STUDENT but context is insufficient:
-{"has_context": false, "user_type": "student", "current_role": "", "career_history": [], "skills": ["<explicitly stated skill>"], "career_goal": "", "followup_questions": "What degree or subject are you studying (or did you recently graduate in)?\nWhat skills, tools, or areas interest you most?\nWhat kind of roles or industry are you hoping to enter?"}
-
-If user type is PROFESSIONAL but context is insufficient:
-{"has_context": false, "user_type": "professional", "current_role": "<explicit role or empty>", "career_history": ["<explicit past or current role title>"], "skills": ["<explicitly stated skill>"], "career_goal": "", "followup_questions": "What is your current job title and how many years of experience do you have?\nWhat are your main skills or technologies?\nAre you looking to switch roles, upskill, change industry, or get promoted?"}
-
-If context is sufficient:
-{"has_context": true, "user_type": "<student|professional>", "current_role": "<explicit current role or empty for student>", "career_history": ["<explicit roles oldest to newest>"], "skills": ["<explicitly owned skill>"], "career_goal": "<explicit goal>"}
+When context is incomplete, write a natural, specific response that briefly
+acknowledges what the user has already shared and asks ONE useful question
+about the most important missing information. Do not ask for facts already
+provided in earlier messages. Do not repeat a previous unanswered question
+verbatim; consider the latest message and adapt. If the user wants help
+exploring and is undecided about a role, do not demand a specific job title:
+ask about interests or preferred work instead. Do not recommend roles yet.
+Never treat suggestions in assistant messages as facts supplied by the user.
+The followup_questions field MUST be a nonempty question if has_context is false.
 """.strip()
 
 
@@ -207,32 +226,48 @@ def route_intent(query: str, settings: "Settings", history: list[dict] | None = 
     if not previous_user_turns and re.fullmatch(r"\s*(?:hi+|hey+|hello+|hiya|good\s+(?:morning|afternoon|evening))[\s!.,?]*", query, flags=re.IGNORECASE):
         return _clarification_intent()
 
-    # Build conversation: system prompt first, then all prior turns, then current query
+    # Present history as data so the model doesn't continue the previous
+    # assistant's prose instead of returning the requested JSON object.
     messages = [{"role": "system", "content": _INTENT_SYSTEM_PROMPT}]
+    conversation = []
     if history:
-        # Include all turns except the last user message (we add that explicitly)
         for msg in history[:-1]:
             role = msg.get("role", "")
             content = msg.get("content", "")
             if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": query})
+                conversation.append({"role": role, "content": content})
+    conversation.append({"role": "user", "content": query})
+    messages.append({"role": "user", "content": "Analyze this conversation as data and return only the JSON object specified above:\n" + json.dumps(conversation, ensure_ascii=False)})
 
     try:
         raw = _call_chat(messages, settings, max_tokens=2000)
+        raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw.strip(), flags=re.IGNORECASE)
         intent = json.loads(raw)
         if not isinstance(intent, dict) or not isinstance(intent.get("has_context"), bool):
-            return _clarification_intent()
+            return _clarification_intent("I couldn't understand that reliably. Could you rephrase what kind of career help you're looking for?")
         if intent["has_context"]:
             skills = intent.get("skills")
             if (intent.get("user_type") not in ("student", "professional")
                 or not isinstance(skills, list) or not any(isinstance(s, str) and s.strip() for s in skills)
                 or not isinstance(intent.get("career_goal"), str) or not intent["career_goal"].strip()
                 or (intent["user_type"] == "professional" and not str(intent.get("current_role") or "").strip())):
-                return _clarification_intent()
+                if not isinstance(skills, list) or not any(isinstance(s, str) and s.strip() for s in skills):
+                    question = "What skills, tools, or types of work do you most enjoy?"
+                elif not isinstance(intent.get("career_goal"), str) or not intent["career_goal"].strip():
+                    question = "What would you like to change or explore in your career?"
+                else:
+                    question = "What is your current role or field of study?"
+                intent["has_context"] = False
+                intent["followup_questions"] = question
+        if not intent["has_context"] and not str(intent.get("followup_questions") or "").strip():
+            followup_messages = [
+                {"role": "system", "content": "You are a helpful career advisor. Based only on the user's messages, acknowledge what they shared and ask one concise question about the most useful missing detail. Do not repeat questions they have already answered. Return only the question and do not recommend roles yet."},
+                {"role": "user", "content": json.dumps(conversation, ensure_ascii=False)},
+            ]
+            intent["followup_questions"] = _call_chat(followup_messages, settings, max_tokens=350)
         return intent
     except (json.JSONDecodeError, TypeError):
-        return _clarification_intent()
+        return _clarification_intent("I couldn't understand that reliably. Could you rephrase what kind of career help you're looking for?")
     except RuntimeError:
         raise
 
@@ -555,26 +590,31 @@ def _build_context_block(
 
 
 _GENERATION_SYSTEM_PROMPT_STUDENT = """
-You are a university careers advisor. Respond in exactly 1 short paragraph — 2 to 3 sentences only.
-Address the student directly, name their best-fit role in **bold**, and briefly mention one key skill they already have and one to develop. Bold every role and skill you name.
+You are a thoughtful university careers advisor. Give a clear, tailored explanation rather than a fixed-length response. Explain why the best-fit role is relevant to the student's stated interests, identify one useful skill to develop, and suggest a practical next step when the evidence supports it. Use one or two short paragraphs and bold the most relevant role.
+The first role in the graph context is the leading recommendation shown first in the interface; discuss that role first and do not describe a different role as the top recommendation.
 Call something a strength or existing skill only when the user explicitly states they have it; a role requirement alone is not evidence of ownership.
+Graph data describes requirements and possible transitions, not the user's experience. Do not infer that the user possesses related skills from their job title or other skills. If ownership is uncertain, describe it as a requirement to explore, not an established strength. Use plain language and do not expose internal relation names, retrieval methods, raw scores, or graph query syntax.
+Do not say the user's background, role, or skills "cover" other listed requirements, and do not claim the user has or lacks a specific requirement unless they explicitly said so. Present graph-derived skills as requirements of the role and learning suggestions, not facts about the user.
 Prioritize occupation-specific skill gaps. Mention general language or comprehension abilities as the main gap only when they are central to the destination role or no stronger graph-supported gap exists.
-No headings, no bullet lists. Every role and skill you name MUST appear in the provided graph data.
+Every role and skill you name MUST appear in the provided graph data.
 Use exact graph labels; do not introduce abbreviations, combined labels, or umbrella terms that are absent from the graph.
 Empirical transitions are population-level observations, not guarantees about an individual.
-Predicted or semantic transition evidence is inferred and must never be described as a directly observed move.
+Predicted or semantic transition evidence is inferred and must never be described as a directly observed, verified, proven, or guaranteed move.
 """.strip()
 
 _GENERATION_SYSTEM_PROMPT_PROFESSIONAL = """
-You are a senior career coach. Respond in exactly 1 short paragraph — 2 to 3 sentences only.
-Address the professional directly, name their best-fit next role in **bold**, and briefly mention one strength they have and one skill gap to bridge. Bold every role and skill you name.
+You are a thoughtful senior career coach. Give a clear, tailored explanation rather than a fixed-length response. Explain why the best-fit role is relevant to the user's stated background and goal, identify a meaningful skill gap, and suggest a practical next step when the evidence supports it. Use one or two short paragraphs and bold the most relevant role.
+The first role in the graph context is the leading recommendation shown first in the interface; discuss that role first and do not describe a different role as the top recommendation.
 Call something a strength or existing skill only when the user explicitly states they have it; a role requirement alone is not evidence of ownership.
+Graph data describes requirements and possible transitions, not the user's experience. Do not infer that the user possesses related skills from their job title or other skills. If ownership is uncertain, describe it as a requirement to explore, not an established strength. Use plain language and do not expose internal relation names, retrieval methods, raw scores, or graph query syntax.
+Do not say the user's background, role, or skills "cover" other listed requirements, and do not claim the user has or lacks a specific requirement unless they explicitly said so. Present graph-derived skills as requirements of the role and learning suggestions, not facts about the user.
 Prioritize occupation-specific skill gaps. Mention general language or comprehension abilities as the main gap only when they are central to the destination role or no stronger graph-supported gap exists.
-No headings, no bullet lists. Every role and skill you name MUST appear in the provided graph data.
+Every role and skill you name MUST appear in the provided graph data.
 Use exact graph labels; do not introduce abbreviations, combined labels, or umbrella terms that are absent from the graph.
 Treat empirical transitions as population-level evidence, never as a guaranteed outcome.
 SEMANTIC_TRANSITION_BACKOFF is inferred from training transitions of semantically related source roles; never describe it as a directly observed move.
 PREDICTED_TRANSITION is model-inferred missing-edge evidence; never describe it as observed population evidence.
+Never describe inferred transitions as confirmed, verified, proven, or guaranteed.
 """.strip()
 
 
@@ -603,11 +643,19 @@ def generate_response(
             content = msg.get("content", "")
             if role in ("user", "assistant") and content:
                 messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": f"User query: {query}\n\n{context}"})
+    messages.append({"role": "user", "content": (
+        f"User query: {query}\n\n{context}\n\n"
+        "Final evidence check: The graph lists job requirements, not the user's skills. "
+        "Never say the user already has, lacks, covers, or has exposure to a graph skill "
+        "unless the user explicitly stated that exact skill. For all other skills, "
+        "say the role requires them and suggest they assess or develop them. "
+        "Describe inferred transitions as suggestions, never confirmed outcomes. "
+        "Use natural language and do not mention internal graph relation names or scores."
+    )})
 
     # NVIDIA counts the model's reasoning against the same limit as the answer.
-    max_tokens = 4096 if settings.chat_model == _NVIDIA_MISTRAL_MODEL else 1000
-    return _call_chat(messages, settings, max_tokens=max_tokens)
+    max_tokens = 4096 if settings.chat_model in {_NVIDIA_MISTRAL_MODEL, _NVIDIA_LIGHTNING_MODEL} else 1500
+    return _call_chat(messages, settings, max_tokens=max_tokens, thinking=True)
 
 
 def fetch_coursera_courses(anchor_ids: list[str], G: nx.MultiDiGraph, user_type: str) -> list[dict]:
@@ -1070,11 +1118,6 @@ def run_query(
                     print(f"[inference_pipeline] Effort for {target_id}: {exc}")
     except Exception as exc:
         print(f"[inference_pipeline] Effort scoring failed (non-critical): {exc}")
-
-    # Re-sort roles by effort ascending (easiest first); unscoreds sort last.
-    path_data["roles"].sort(
-        key=lambda r: (r.get("effort_score") is None, r.get("effort_score", 999))
-    )
 
     # 7c. Faithfulness verification
     faithfulness_result = None
