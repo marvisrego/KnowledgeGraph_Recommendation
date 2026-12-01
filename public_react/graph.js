@@ -155,8 +155,15 @@ async function loadGraph() {
     const controller = new AbortController();
     loadController = controller;
     try {
-        const response = await fetch("/api/graph-data", { signal: controller.signal });
-        if (!response.ok) throw new Error("The server returned " + response.status + ".");
+        let response;
+        while (true) {
+            response = await fetch("/api/graph-data", { signal: controller.signal });
+            if (response.ok) break;
+            const detail = await response.json().catch(function () { return {}; });
+            if (response.status !== 503 || !detail.loading) throw new Error(detail.error || "The server returned " + response.status + ".");
+            await new Promise(function (resolve) { setTimeout(resolve, 2500); });
+            if (controller.signal.aborted) return;
+        }
         const data = await response.json();
         if (loadController !== controller) return;
         if (!data || !Array.isArray(data.nodes) || !Array.isArray(data.edges) || !data.nodes.length) throw new Error("No graph sample was returned.");
@@ -186,5 +193,8 @@ ui.nodeSelect.addEventListener("change", function () {
     }
     selectNode(graph.$id(ui.nodeSelect.value));
 });
-ui.retry.addEventListener("click", loadGraph);
+ui.retry.addEventListener("click", async function () {
+    try { await fetch("/api/retry", { method: "POST" }); } catch (_) { /* The graph request will show the error. */ }
+    loadGraph();
+});
 loadGraph();

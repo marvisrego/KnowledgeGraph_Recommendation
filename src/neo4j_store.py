@@ -292,31 +292,35 @@ class Neo4jGraphStore:
 
     def load_networkx(self) -> nx.MultiDiGraph:
         graph = nx.MultiDiGraph()
-        node_rows = self._read(
-            "MATCH (n:Entity {graph_id: $graph_id}) "
-            "RETURN n.entity_id AS entity_id, properties(n) AS properties",
-            graph_id=self.graph_id,
-        )
-        for row in node_rows:
-            properties = dict(row["properties"])
-            entity_id = str(row["entity_id"])
-            for key in ("graph_id", "entity_id", "entity_key"):
-                properties.pop(key, None)
-            graph.add_node(entity_id, **properties)
+        try:
+            with self.driver.session(database=self.database, fetch_size=1000) as session:
+                nodes = session.run(
+                    "MATCH (n:Entity {graph_id: $graph_id}) "
+                    "RETURN n.entity_id AS entity_id, properties(n) AS properties",
+                    graph_id=self.graph_id,
+                )
+                for row in nodes:
+                    properties = dict(row["properties"])
+                    entity_id = str(row["entity_id"])
+                    for key in ("graph_id", "entity_id", "entity_key"):
+                        properties.pop(key, None)
+                    graph.add_node(entity_id, **properties)
 
-        edge_rows = self._read(
-            "MATCH (source:Entity {graph_id: $graph_id})-[r]->(target:Entity {graph_id: $graph_id}) "
-            "RETURN source.entity_id AS source_id, target.entity_id AS target_id, "
-            "type(r) AS relation, properties(r) AS properties",
-            graph_id=self.graph_id,
-        )
-        for row in edge_rows:
-            properties = dict(row["properties"])
-            key = str(properties.pop("original_edge_key", properties.get("edge_key", row["relation"])))
-            properties.pop("graph_id", None)
-            properties.pop("edge_key", None)
-            properties["relation"] = str(row["relation"])
-            graph.add_edge(str(row["source_id"]), str(row["target_id"]), key=key, **properties)
+                edges = session.run(
+                    "MATCH (source:Entity {graph_id: $graph_id})-[r]->(target:Entity {graph_id: $graph_id}) "
+                    "RETURN source.entity_id AS source_id, target.entity_id AS target_id, "
+                    "type(r) AS relation, properties(r) AS properties",
+                    graph_id=self.graph_id,
+                )
+                for row in edges:
+                    properties = dict(row["properties"])
+                    key = str(properties.pop("original_edge_key", properties.get("edge_key", row["relation"])))
+                    properties.pop("graph_id", None)
+                    properties.pop("edge_key", None)
+                    properties["relation"] = str(row["relation"])
+                    graph.add_edge(str(row["source_id"]), str(row["target_id"]), key=key, **properties)
+        except Exception as exc:
+            raise RuntimeError("Neo4j Aura graph loading failed") from exc
         return graph
 
     def validate_graph(self, expected: nx.MultiDiGraph) -> dict[str, Any]:
