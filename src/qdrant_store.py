@@ -115,14 +115,14 @@ def validate_qdrant_settings(settings) -> None:
         for name, value in (
             ("VECTOR_ENDPOINT", settings.vector_endpoint),
             ("VECTOR_PASS", settings.vector_pass),
-            ("KG_ID", settings.kg_id),
+            ("AURA_INSTANCEID or KG_ID", settings.kg_id),
         )
         if not str(value or "").strip()
     ]
     if missing:
         raise RuntimeError(f"Missing required Qdrant settings: {', '.join(missing)}")
     if not str(settings.qdrant_collection or "").strip():
-        raise RuntimeError("QDRANT_COLLECTION must not be empty")
+        raise RuntimeError("Qdrant collection name must not be empty")
     if settings.qdrant_batch_size < 1:
         raise RuntimeError("QDRANT_BATCH_SIZE must be positive")
 
@@ -297,10 +297,11 @@ def alignment_from_prepared_vectors(
 class QdrantCollectionAdapter:
     """Expose Qdrant through the query/get surface used by current retrieval."""
 
-    def __init__(self, client, collection_name: str, graph_id: str) -> None:
+    def __init__(self, client, collection_name: str, graph_id: str, vector_name: str | None = None) -> None:
         self.client = client
         self.collection_name = collection_name
         self.graph_id = graph_id
+        self.vector_name = vector_name
 
     def query(self, *, query_embeddings, n_results: int, include=None) -> dict[str, list]:
         from qdrant_client import models
@@ -314,6 +315,7 @@ class QdrantCollectionAdapter:
                 response = self.client.query_points(
                     collection_name=self.collection_name,
                     query=list(raw_vector),
+                    using=self.vector_name,
                     query_filter=graph_filter,
                     limit=n_results,
                     with_payload=True,
@@ -379,7 +381,10 @@ class QdrantCollectionAdapter:
             "documents": [str(payload.get("text", "")) for payload in payloads],
         }
         if with_vectors:
-            result["embeddings"] = [record.vector for record in records]
+            result["embeddings"] = [
+                record.vector[self.vector_name] if self.vector_name else record.vector
+                for record in records
+            ]
         return result
 
     def count(self) -> int:
@@ -400,6 +405,7 @@ class QdrantVectorStore:
         self.collection_name = collection_name
         self.graph_id = graph_id
         self.batch_size = batch_size
+        self.vector_name: str | None = None
 
     @classmethod
     def from_settings(cls, settings) -> "QdrantVectorStore":
@@ -410,7 +416,23 @@ class QdrantVectorStore:
             batch_size=settings.qdrant_batch_size,
         )
 
-    def rebuild(self, points: Sequence[PreparedVector]) -> dict[str, int]:
+    def read_vector_config(self):
+        """Resolve the dense vector for an existing collection."""
+        params = self.client.get_collection(self.collection_name).config.params.vectors
+        self.vector_name = None
+        if isinstance(params, dict):
+            if "dense" in params:
+                self.vector_name = "dense"
+            elif len(params) == 1:
+                self.vector_name = next(iter(params))
+            else:
+                raise RuntimeError("Qdrant collection has no unambiguous dense vector")
+            params = params[self.vector_name]
+        if params is None:
+            raise RuntimeError("Qdrant collection has no dense vector")
+        return params
+
+    def rebuild(self, points: Sequence[PreparedVector], *, preserve_collection: bool = False) -> dict[str, int]:
         from qdrant_client import models
 
         if not points:
@@ -420,12 +442,20 @@ class QdrantVectorStore:
             raise RuntimeError("Prepared vectors have inconsistent dimensions")
         dimension = dimensions.pop()
         try:
-            if self.client.collection_exists(self.collection_name):
+            exists = self.client.collection_exists(self.collection_name)
+            if exists and not preserve_collection:
                 self.client.delete_collection(self.collection_name)
-            self.client.create_collection(
-                collection_name=self.collection_name,
-                vectors_config=models.VectorParams(size=dimension, distance=models.Distance.COSINE),
-            )
+                exists = False
+            if exists:
+                params = self.read_vector_config()
+                if params.size != dimension or params.distance != models.Distance.COSINE:
+                    raise RuntimeError("Qdrant collection must use matching cosine vectors")
+            else:
+                self.vector_name = None
+                self.client.create_collection(
+                    collection_name=self.collection_name,
+                    vectors_config=models.VectorParams(size=dimension, distance=models.Distance.COSINE),
+                )
             self.ensure_payload_indexes()
             for offset in range(0, len(points), self.batch_size):
                 batch = points[offset : offset + self.batch_size]
@@ -435,7 +465,10 @@ class QdrantVectorStore:
                     points=[
                         models.PointStruct(
                             id=point.point_id,
-                            vector=point.vector.tolist(),
+                            vector=(
+                                {self.vector_name: point.vector.tolist()}
+                                if self.vector_name else point.vector.tolist()
+                            ),
                             payload=point.payload,
                         )
                         for point in batch
@@ -462,7 +495,7 @@ class QdrantVectorStore:
             raise RuntimeError("Qdrant payload-index creation failed") from exc
 
     def adapter(self) -> QdrantCollectionAdapter:
-        return QdrantCollectionAdapter(self.client, self.collection_name, self.graph_id)
+        return QdrantCollectionAdapter(self.client, self.collection_name, self.graph_id, self.vector_name)
 
     def validate(self, points: Sequence[PreparedVector]) -> dict[str, Any]:
         adapter = self.adapter()
@@ -485,7 +518,14 @@ class QdrantVectorStore:
 
 def load_qdrant_collection(settings) -> QdrantCollectionAdapter:
     store = QdrantVectorStore.from_settings(settings)
-    adapter = store.adapter()
-    if adapter.count() <= 0:
-        raise RuntimeError("Qdrant collection is empty; run python rebuild_databases.py")
-    return adapter
+    try:
+        store.read_vector_config()
+        adapter = store.adapter()
+        if adapter.count() <= 0:
+            raise RuntimeError("Qdrant collection is empty; run python rebuild_databases.py")
+        return adapter
+    except Exception as exc:
+        store.client.close()
+        if isinstance(exc, RuntimeError):
+            raise
+        raise RuntimeError("Qdrant collection configuration could not be loaded") from exc

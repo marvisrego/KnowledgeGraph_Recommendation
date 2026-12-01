@@ -137,14 +137,16 @@ class Settings:
             ),
             cohere_rerank_model=os.getenv("COHERE_RERANK_MODEL", "Cohere-rerank-v4.0-pro"),
             # Cloud persistence
-            kg_uri=os.getenv("KG_URI"),
-            kg_user=os.getenv("KG_USER"),
-            kg_pass=os.getenv("KG_PASS"),
-            kg_id=os.getenv("KG_ID"),
+            kg_uri=os.getenv("NEO4J_URI") or os.getenv("KG_URI"),
+            kg_user=os.getenv("NEO4J_USERNAME") or os.getenv("KG_USER"),
+            kg_pass=os.getenv("NEO4J_PASSWORD") or os.getenv("KG_PASS"),
+            kg_id=os.getenv("KG_ID") or os.getenv("AURA_INSTANCEID"),
             neo4j_database=os.getenv("NEO4J_DATABASE") or None,
             vector_endpoint=os.getenv("VECTOR_ENDPOINT"),
             vector_pass=os.getenv("VECTOR_PASS"),
-            qdrant_collection=os.getenv("QDRANT_COLLECTION", "career_roles"),
+            qdrant_collection=(
+                os.getenv("collection_name") or os.getenv("QDRANT_COLLECTION", "career_roles")
+            ),
             neo4j_batch_size=int(os.getenv("NEO4J_BATCH_SIZE", "1000")),
             qdrant_batch_size=int(os.getenv("QDRANT_BATCH_SIZE", "100")),
             # Paths

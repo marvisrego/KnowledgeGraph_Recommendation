@@ -41,13 +41,10 @@ docs/
 # --- Project records and planning docs (local only) ---
 ARCHITECTURE.md
 ARCHITECTURE.html
-novelty.md
-Writing/
 skills-lock.json
 server.log
 
 # --- Claude / agent tooling (local only) ---
-.agents/
 .claude/
 ~/
 
@@ -58,3 +55,36 @@ Thumbs.db
 # --- Removed legacy ---
 CODE/
 static/
+# Added by code-review-graph
+.code-review-graph/
+
+# Local research, authoring, and development resources
+/.agents/
+/Writing/
+/presentation/
+/frontend/
+/evaluation/
+/tests/
+/.github/
+/ALL_STEPS.md
+/HANDOFF.md
+/improvemethandoff.md
+/novelty.md
+/rebuild_databases.py
+/train_link_prediction_cloud.py
+/requirements-research.txt
+/requirements-training.txt
+/vercel.json
+/.vercelignore
+/src/esco_preprocessing.py
+/src/graph_build.py
+/src/graph_quality.py
+/src/graph_store.py
+/src/isco_edges.py
+/src/jobhop_feature_benchmark.py
+/src/jobhop_preprocessing.py
+/src/karrierewege_preprocessing.py
+/src/onet_preprocessing.py
+/src/trajectory_benchmark.py
+/src/transition_ranker.py
+/src/transition_walk.py

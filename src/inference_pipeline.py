@@ -188,7 +188,7 @@ def retrieve_candidates(
     from src.embeddings_index import embed_texts
 
     try:
-        vectors = embed_texts([query], settings)
+        vectors = embed_texts([query], settings, input_type="query")
     except RuntimeError:
         raise
 

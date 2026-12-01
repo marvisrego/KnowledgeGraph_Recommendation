@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,10 +27,14 @@ if TYPE_CHECKING:
 
 _RUNTIME_CHROMA_DIR: Path | None = None
 _RUNTIME_CHROMA_LOCK = threading.Lock()
+_NVIDIA_REQUEST_LOCK = threading.Lock()
+_NVIDIA_NEXT_REQUEST = 0.0
+_NVIDIA_REQUEST_INTERVAL = 60 / 38
+_NVIDIA_MODEL = "nvidia/nemotron-3.5-embed-8b"
 
 
 # ---------------------------------------------------------------------------
-# Azure Embedding API
+# Embedding APIs
 # ---------------------------------------------------------------------------
 
 def _post_json(url: str, payload: dict, headers: dict, timeout: int = 60) -> dict:
@@ -43,42 +48,75 @@ def _post_json(url: str, payload: dict, headers: dict, timeout: int = 60) -> dic
         raise RuntimeError(
             f"[embeddings_index] HTTP {exc.code} from {url}: {body_text}"
         ) from exc
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, TimeoutError) as exc:
         raise RuntimeError(
-            f"[embeddings_index] Connection error calling {url}: {exc.reason}"
+            f"[embeddings_index] Connection error calling {url}: {exc}"
         ) from exc
 
 
-def embed_texts(texts: list[str], settings: "Settings") -> list[list[float]]:
-    """Embed a list of texts using the Azure embedding endpoint.
+def _wait_for_nvidia_slot() -> None:
+    global _NVIDIA_NEXT_REQUEST
+    with _NVIDIA_REQUEST_LOCK:
+        wait = _NVIDIA_NEXT_REQUEST - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _NVIDIA_NEXT_REQUEST = time.monotonic() + _NVIDIA_REQUEST_INTERVAL
 
-    Batches requests and retries transient timeouts, rate limits, and 5xx errors.
-    Returns a list of float vectors in the same order as input texts.
-    """
+
+def _retry_after(exc: RuntimeError) -> float:
+    cause = exc.__cause__
+    if not isinstance(cause, urllib.error.HTTPError) or not cause.headers:
+        return 0
+    value = cause.headers.get("Retry-After")
+    if not value:
+        return 0
+    try:
+        return float(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def embed_texts(
+    texts: list[str], settings: "Settings", *, input_type: str = "passage"
+) -> list[list[float]]:
+    """Embed texts in input order, retrying transient API failures."""
     if not settings.embed_model_api_key:
         raise RuntimeError(
             "[embeddings_index] EMBED_MODEL_API_KEY is not set. "
             "Add it to your .env file."
         )
 
-    url = settings.embed_model_endpoint.rstrip("/") + "/openai/v1/embeddings"
-    headers = {
-        "Content-Type": "application/json",
-        "api-key": settings.embed_model_api_key,
-    }
+    endpoint = settings.embed_model_endpoint.rstrip("/")
+    nvidia = settings.embed_model.casefold() in {_NVIDIA_MODEL, "nemotron-3.5-embed-8b-bf16"}
+    headers = {"Content-Type": "application/json"}
+    model = settings.embed_model
+    batch_size = settings.embed_batch_size
+    if batch_size < 1:
+        raise ValueError("EMBED_BATCH_SIZE must be positive")
+    if nvidia:
+        url = endpoint if endpoint.endswith("/embeddings") else endpoint.removesuffix("/v1") + "/v1/embeddings"
+        headers["Authorization"] = f"Bearer {settings.embed_model_api_key}"
+        model = _NVIDIA_MODEL
+        batch_size = min(batch_size, 32)
+    else:
+        url = endpoint if endpoint.endswith("/embeddings") else endpoint + "/openai/v1/embeddings"
+        headers["api-key"] = settings.embed_model_api_key
 
     all_vectors: list[list[float]] = []
-    batch_size = settings.embed_batch_size
 
     for batch_start in range(0, len(texts), batch_size):
         batch = texts[batch_start : batch_start + batch_size]
-        payload = {"model": settings.embed_model, "input": batch}
+        payload = {"model": model, "input": batch}
+        if nvidia:
+            payload.update(input_type=input_type, encoding_format="float", truncate="END")
 
         # API gateways can occasionally time out during an otherwise healthy
         # full rebuild. Retry only transient errors; invalid requests still fail.
         max_retries = 6
         for attempt in range(max_retries):
             try:
+                if nvidia:
+                    _wait_for_nvidia_slot()
                 result = _post_json(url, payload, headers)
                 break
             except RuntimeError as exc:
@@ -88,7 +126,7 @@ def embed_texts(texts: list[str], settings: "Settings") -> list[list[float]]:
                     or "Connection error" in message
                 )
                 if retryable and attempt < max_retries - 1:
-                    wait = min(2 ** attempt, 16)
+                    wait = max(min(2 ** attempt, 16), _retry_after(exc))
                     print(
                         f"[embeddings_index] Transient embedding failure; "
                         f"retrying in {wait}s ({attempt + 1}/{max_retries - 1}) ...",
@@ -98,8 +136,9 @@ def embed_texts(texts: list[str], settings: "Settings") -> list[list[float]]:
                 else:
                     raise
 
-        # data is a list of {index, embedding} dicts
         sorted_items = sorted(result["data"], key=lambda x: x["index"])
+        if [item["index"] for item in sorted_items] != list(range(len(batch))):
+            raise RuntimeError("Embedding API returned incorrect input indices")
         all_vectors.extend(item["embedding"] for item in sorted_items)
 
     return all_vectors
