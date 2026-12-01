@@ -8,6 +8,7 @@ All external API calls use urllib.request — no openai SDK dependency.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -180,12 +181,32 @@ If context is sufficient:
 """.strip()
 
 
+def _clarification_intent(message: str | None = None) -> dict:
+    return {
+        "has_context": False,
+        "user_type": "unknown",
+        "current_role": "",
+        "career_history": [],
+        "skills": [],
+        "career_goal": "",
+        "followup_questions": message or (
+            "Hi! Tell me a little about your current role or field of study, "
+            "your skills or interests, and what you'd like to do next."
+        ),
+    }
+
+
 def route_intent(query: str, settings: "Settings", history: list[dict] | None = None) -> dict:
     """Classify user intent using full conversation history.
 
     history: full messages list from the client (role/content dicts).
     Returns dict with 'has_context', 'user_type', and optional 'followup_questions'.
     """
+    # A greeting with no earlier career information has no retrieval signal.
+    previous_user_turns = [m for m in (history or [])[:-1] if m.get("role") == "user" and str(m.get("content", "")).strip()]
+    if not previous_user_turns and re.fullmatch(r"\s*(?:hi+|hey+|hello+|hiya|good\s+(?:morning|afternoon|evening))[\s!.,?]*", query, flags=re.IGNORECASE):
+        return _clarification_intent()
+
     # Build conversation: system prompt first, then all prior turns, then current query
     messages = [{"role": "system", "content": _INTENT_SYSTEM_PROMPT}]
     if history:
@@ -199,16 +220,19 @@ def route_intent(query: str, settings: "Settings", history: list[dict] | None = 
 
     try:
         raw = _call_chat(messages, settings, max_tokens=2000)
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {
-            "has_context": True,
-            "user_type": "professional",
-            "current_role": "",
-            "career_history": [],
-            "skills": [],
-            "career_goal": "",
-        }
+        intent = json.loads(raw)
+        if not isinstance(intent, dict) or not isinstance(intent.get("has_context"), bool):
+            return _clarification_intent()
+        if intent["has_context"]:
+            skills = intent.get("skills")
+            if (intent.get("user_type") not in ("student", "professional")
+                or not isinstance(skills, list) or not any(isinstance(s, str) and s.strip() for s in skills)
+                or not isinstance(intent.get("career_goal"), str) or not intent["career_goal"].strip()
+                or (intent["user_type"] == "professional" and not str(intent.get("current_role") or "").strip())):
+                return _clarification_intent()
+        return intent
+    except (json.JSONDecodeError, TypeError):
+        return _clarification_intent()
     except RuntimeError:
         raise
 
@@ -832,16 +856,12 @@ def run_query(
     # 1. Intent routing
     try:
         intent = route_intent(query, settings, history=history)
-    except RuntimeError as exc:
-        print(f"[inference_pipeline] Intent routing failed (continuing): {exc}")
-        intent = {
-            "has_context": True,
-            "user_type": "professional",
-            "current_role": "",
-            "career_history": [],
-            "skills": [],
-            "career_goal": "",
-        }
+    except RuntimeError:
+        intent = _clarification_intent("I'm having trouble understanding your request right now. Please try again shortly.")
+
+    if not intent.get("has_context", False):
+        return {"message": intent.get("followup_questions") or _clarification_intent()["followup_questions"],
+                "courses": [], "path": {}, "explore": {}, "evidence": {}}
 
     user_type = intent.get("user_type", "professional")
     if user_type not in ("student", "professional"):

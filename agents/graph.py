@@ -2,7 +2,7 @@
 
 Conditional routing:
 - has_context=True  → full pipeline (retrieval → ranking → traversal → effort → generation → faithfulness → explanation → courses)
-- has_context=False → partial pipeline (retrieval → explore data only)
+- has_context=False → clarification without retrieval or recommendations
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ def _route_after_intent(state: CareerAgentState) -> str:
     """Conditional edge: route based on has_context."""
     if state.get("has_context", True):
         return "retrieval"
-    return "retrieval_partial"
+    return "clarify"
 
 
 def _route_after_traversal(state: CareerAgentState) -> str:
@@ -48,7 +48,7 @@ def _build_explore(state: CareerAgentState, *, G, **kwargs) -> dict[str, Any]:
     intent = state.get("intent", {})
 
     explore_data = _build_explore_data(anchor_ids, triples, G) if anchor_ids else {}
-    message = intent.get("followup_questions", "Could you tell me more about your background and goals?")
+    message = intent.get("followup_questions") or "Could you tell me more about your background and goals?"
 
     return {
         "explore_data": explore_data,
@@ -97,7 +97,6 @@ def build_career_graph(
     # Add nodes
     workflow.add_node("intent", intent)
     workflow.add_node("retrieval", retrieval)
-    workflow.add_node("retrieval_partial", retrieval)
     workflow.add_node("ranking", ranking)
     workflow.add_node("qualification", qualification)
     workflow.add_node("traversal", traversal)
@@ -109,6 +108,7 @@ def build_career_graph(
     workflow.add_node("faithfulness", faithfulness)
     workflow.add_node("explanation", explanation)
     workflow.add_node("explore", explore)
+    workflow.add_node("clarify", explore)
 
     # Set entry point
     workflow.set_entry_point("intent")
@@ -116,7 +116,7 @@ def build_career_graph(
     # Conditional routing after intent
     workflow.add_conditional_edges("intent", _route_after_intent, {
         "retrieval": "retrieval",
-        "retrieval_partial": "retrieval_partial",
+        "clarify": "clarify",
     })
 
     # Full context path
@@ -136,8 +136,8 @@ def build_career_graph(
     workflow.add_edge("explanation", END)
 
     # Partial context path
-    workflow.add_edge("retrieval_partial", "ranking")
     workflow.add_edge("explore", END)
+    workflow.add_edge("clarify", END)
 
     return workflow.compile()
 

@@ -10,7 +10,7 @@ from agents.state import CareerAgentState
 
 def intent_node(state: CareerAgentState, *, settings, G, **kwargs) -> dict[str, Any]:
     """Run intent routing via LLM. Extracts user type, skills, role, and goal."""
-    from src.inference_pipeline import route_intent, _user_authored_texts
+    from src.inference_pipeline import route_intent, _clarification_intent
 
     t0 = time.time()
     query = state["query"]
@@ -18,15 +18,8 @@ def intent_node(state: CareerAgentState, *, settings, G, **kwargs) -> dict[str, 
 
     try:
         intent = route_intent(query, settings, history=history)
-    except RuntimeError as exc:
-        intent = {
-            "has_context": True,
-            "user_type": "professional",
-            "current_role": "",
-            "career_history": [],
-            "skills": [],
-            "career_goal": "",
-        }
+    except RuntimeError:
+        intent = _clarification_intent("I'm having trouble understanding your request right now. Please try again shortly.")
 
     user_type = intent.get("user_type", "professional")
     if user_type not in ("student", "professional"):
@@ -35,6 +28,6 @@ def intent_node(state: CareerAgentState, *, settings, G, **kwargs) -> dict[str, 
     return {
         "intent": intent,
         "user_type": user_type,
-        "has_context": intent.get("has_context", True),
+        "has_context": intent.get("has_context", False),
         "metadata": {**state.get("metadata", {}), "intent_ms": int((time.time() - t0) * 1000)},
     }
