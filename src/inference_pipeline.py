@@ -10,11 +10,16 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import networkx as nx
 
 from src.transition_policy import is_training_transition
+
+_NVIDIA_MISTRAL_MODEL = "mistralai/mistral-large-4-1t-a52b"
+_NVIDIA_LIGHTNING_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 if TYPE_CHECKING:
     from config import Settings
@@ -24,12 +29,13 @@ if TYPE_CHECKING:
 # Low-level HTTP helpers
 # ---------------------------------------------------------------------------
 
-def _post_json(url: str, payload: dict, headers: dict, timeout: int = 60) -> dict:
+@contextmanager
+def _post(url: str, payload: dict, headers: dict, timeout: int):
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            yield resp
     except urllib.error.HTTPError as exc:
         body_text = exc.read().decode("utf-8", errors="replace")
         raise RuntimeError(
@@ -39,46 +45,79 @@ def _post_json(url: str, payload: dict, headers: dict, timeout: int = 60) -> dic
         raise RuntimeError(
             f"[inference_pipeline] Connection error calling {url}: {exc.reason}"
         ) from exc
+    except TimeoutError as exc:
+        raise RuntimeError("[inference_pipeline] Model endpoint timed out") from exc
 
 
-def _chat_headers(settings: "Settings") -> dict:
+def _post_json(url: str, payload: dict, headers: dict, timeout: int = 60) -> dict:
+    with _post(url, payload, headers, timeout) as response:
+        return json.load(response)
+
+
+def _read_chat_stream(response) -> str:
+    parts: list[str] = []
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        event = line.removeprefix(b"data:").strip()
+        if event == b"[DONE]":
+            return "".join(parts).strip()
+        if not event:
+            continue
+        try:
+            chunk = json.loads(event)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("[inference_pipeline] Invalid chat stream event") from exc
+        if chunk.get("error"):
+            raise RuntimeError("[inference_pipeline] Chat endpoint returned a stream error")
+        for choice in chunk.get("choices", []):
+            content = (choice.get("delta") or {}).get("content")
+            if isinstance(content, str):
+                parts.append(content)
+    raise RuntimeError("[inference_pipeline] Chat stream ended before completion")
+
+
+def _call_chat(messages: list[dict], settings: "Settings", max_tokens: int = 1000) -> str:
+    """Call the configured Responses or Chat Completions endpoint."""
     if not settings.chat_model_api_key:
         raise RuntimeError(
             "[inference_pipeline] CHAT_MODEL_API_KEY is not set. "
             "Add it to your .env file."
         )
-    return {
-        "Content-Type": "application/json",
-        "api-key": settings.chat_model_api_key,
-    }
+    endpoint = settings.chat_model_endpoint
+    completions = urlsplit(endpoint).path.rstrip("/").endswith("/chat/completions")
+    headers = {"Content-Type": "application/json"}
+    payload = {"model": settings.chat_model}
+    if completions:
+        headers["Authorization"] = f"Bearer {settings.chat_model_api_key}"
+        payload.update(messages=messages, max_tokens=max_tokens, stream=False)
+        if settings.chat_model == _NVIDIA_LIGHTNING_MODEL:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if settings.chat_model == _NVIDIA_MISTRAL_MODEL:
+            headers["Accept"] = "text/event-stream"
+            payload["stream"] = True
+            with _post(endpoint, payload, headers, timeout=120) as response:
+                answer = _read_chat_stream(response)
+            if not answer:
+                raise RuntimeError("[inference_pipeline] Chat model returned no answer")
+            return answer
+    else:
+        headers["api-key"] = settings.chat_model_api_key
+        payload.update(input=messages, max_output_tokens=max_tokens)
 
-
-def _call_chat(messages: list[dict], settings: "Settings", max_tokens: int = 1000) -> str:
-    """Call the chat model (OpenAI Responses API via APIM proxy)."""
-    payload = {
-        "model": settings.chat_model,
-        "input": messages,
-        "max_output_tokens": max_tokens,
-    }
-    result = _post_json(
-        settings.chat_model_endpoint,
-        payload,
-        _chat_headers(settings),
-        timeout=120,
-    )
-    # Responses API shape: find the first output item of type 'message'
-    # (reasoning models also emit a 'reasoning' item which we skip)
+    result = _post_json(endpoint, payload, headers, timeout=120)
     try:
-        for item in result.get("output", []):
-            if item.get("type") == "message":
-                return item["content"][0]["text"].strip()
-        raise RuntimeError(
-            f"[inference_pipeline] Unexpected chat response shape: {result}"
-        )
+        if completions:
+            answer = result["choices"][0]["message"].get("content")
+            if isinstance(answer, str) and answer.strip():
+                return answer.strip()
+        else:
+            for item in result.get("output", []):
+                if item.get("type") == "message":
+                    return item["content"][0]["text"].strip()
     except (KeyError, IndexError, TypeError) as exc:
-        raise RuntimeError(
-            f"[inference_pipeline] Unexpected chat response shape: {result}"
-        ) from exc
+        raise RuntimeError("[inference_pipeline] Unexpected chat response shape") from exc
+    raise RuntimeError("[inference_pipeline] Chat model returned no answer")
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +348,7 @@ def augment_candidates_with_transitions(
 
 
 # ---------------------------------------------------------------------------
-# Step 3: Reranking (Cohere rerank via Azure APIM)
+# Step 3: Reranking
 # ---------------------------------------------------------------------------
 
 def rerank_candidates(
@@ -317,41 +356,41 @@ def rerank_candidates(
     candidates: list[dict],
     settings: "Settings",
 ) -> list[dict]:
-    """Rerank candidates with Cohere rerank via Azure APIM.
-    Returns top settings.rerank_top_n candidates sorted by reranker score."""
+    """Return the top candidates by score from the configured reranker."""
+    if not candidates:
+        return []
     if not settings.cohere_rerank_api_key:
         raise RuntimeError(
-            "[inference_pipeline] COHERE_RERANK_API_KEY is not set. "
+            "[inference_pipeline] RERANK_API_KEY is not set. "
             "Add it to your .env file."
         )
 
     documents = [c["document"] for c in candidates]
-    payload = {
-        "model": settings.cohere_rerank_model,
-        "query": query,
-        "documents": documents,
-        "top_n": settings.rerank_top_n,
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "api-key": settings.cohere_rerank_api_key,
-    }
+    model = settings.cohere_rerank_model
+    headers = {"Content-Type": "application/json"}
+    payload = {"model": model}
+    if model.casefold() == "nvidia/nemotron-3.5-rerank-8b":
+        headers["Authorization"] = f"Bearer {settings.cohere_rerank_api_key}"
+        payload.update(query={"text": query}, passages=[{"text": text} for text in documents], truncate="END")
+        rankings_key, score_key = "rankings", "logit"
+    else:
+        headers["api-key"] = settings.cohere_rerank_api_key
+        payload.update(query=query, documents=documents, top_n=settings.rerank_top_n)
+        rankings_key, score_key = "results", "relevance_score"
 
+    result = _post_json(settings.cohere_rerank_endpoint, payload, headers, timeout=60)
     try:
-        result = _post_json(settings.cohere_rerank_endpoint, payload, headers, timeout=60)
-    except RuntimeError:
-        raise
-
-    # Cohere v2 shape: {"results": [{"index": int, "relevance_score": float}, ...]}
-    rankings = result.get("results", [])
-    ranked = sorted(rankings, key=lambda x: x.get("relevance_score", 0.0), reverse=True)
-    top_n = ranked[: settings.rerank_top_n]
-
-    return [
-        {**candidates[r["index"]], "rerank_score": r.get("relevance_score", 0.0)}
-        for r in top_n
-        if r["index"] < len(candidates)
-    ]
+        ranked = sorted(
+            (row for row in result[rankings_key] if 0 <= row["index"] < len(candidates)),
+            key=lambda row: row[score_key],
+            reverse=True,
+        )
+        return [
+            {**candidates[row["index"]], "rerank_score": row[score_key]}
+            for row in ranked[:settings.rerank_top_n]
+        ]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("[inference_pipeline] Unexpected reranker response shape") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -542,10 +581,9 @@ def generate_response(
                 messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": f"User query: {query}\n\n{context}"})
 
-    try:
-        return _call_chat(messages, settings, max_tokens=1000)
-    except RuntimeError:
-        raise
+    # NVIDIA counts the model's reasoning against the same limit as the answer.
+    max_tokens = 4096 if settings.chat_model == _NVIDIA_MISTRAL_MODEL else 1000
+    return _call_chat(messages, settings, max_tokens=max_tokens)
 
 
 def fetch_coursera_courses(anchor_ids: list[str], G: nx.MultiDiGraph, user_type: str) -> list[dict]:

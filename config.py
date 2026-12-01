@@ -29,17 +29,17 @@ def _load_dotenv(root: Path) -> None:
 
 @dataclass
 class Settings:
-    # --- Chat model (OpenAI Responses API via APIM proxy) ---
+    # --- Chat model ---
     chat_model_api_key: str | None
-    chat_model_endpoint: str          # full URL ending in /openai/v1/responses
+    chat_model_endpoint: str          # full Responses or Chat Completions URL
     chat_model: str                   # model name sent in the request body
 
-    # --- Embedding model (same APIM gateway) ---
+    # --- Embedding model ---
     embed_model_api_key: str | None
-    embed_model_endpoint: str         # base URL; code appends /openai/v1/embeddings
+    embed_model_endpoint: str         # base URL or full embeddings URL
     embed_model: str
 
-    # --- Cohere reranker (via Azure APIM) ---
+    # --- Reranker (legacy field names) ---
     cohere_rerank_api_key: str | None
     cohere_rerank_endpoint: str
     cohere_rerank_model: str
@@ -129,13 +129,15 @@ class Settings:
                 "https://career.azure-api.net/career-graph-ai",
             ),
             embed_model=os.getenv("EMBED_MODEL", "text-embedding-3-large"),
-            # Cohere reranker
-            cohere_rerank_api_key=os.getenv("COHERE_RERANK_API_KEY"),
-            cohere_rerank_endpoint=os.getenv(
+            # Reranker
+            cohere_rerank_api_key=os.getenv("RERANK_API_KEY") or os.getenv("COHERE_RERANK_API_KEY"),
+            cohere_rerank_endpoint=os.getenv("RERANK_ENDPOINT") or os.getenv(
                 "COHERE_RERANK_ENDPOINT",
                 "https://career.azure-api.net/career-graph-ai/providers/cohere/v2/rerank",
             ),
-            cohere_rerank_model=os.getenv("COHERE_RERANK_MODEL", "Cohere-rerank-v4.0-pro"),
+            cohere_rerank_model=(
+                os.getenv("RERANK_MODEL") or os.getenv("COHERE_RERANK_MODEL", "Cohere-rerank-v4.0-pro")
+            ),
             # Cloud persistence
             kg_uri=os.getenv("NEO4J_URI") or os.getenv("KG_URI"),
             kg_user=os.getenv("NEO4J_USERNAME") or os.getenv("KG_USER"),
