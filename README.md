@@ -226,8 +226,10 @@ Create an uncommitted `.env` file; never commit or print credentials.
 | Chat | `CHAT_MODEL_API_KEY`, `CHAT_MODEL_ENDPOINT`, `CHAT_MODEL` |
 | Embeddings | `EMBED_MODEL_API_KEY`, `EMBED_MODEL_ENDPOINT`, `EMBED_MODEL` |
 | Reranking | `COHERE_RERANK_API_KEY`, `COHERE_RERANK_ENDPOINT`, `COHERE_RERANK_MODEL` |
-| Neo4j AuraDB | `KG_URI`, `KG_USER`, `KG_PASS`, `KG_ID`, optional `NEO4J_DATABASE` |
-| Qdrant Cloud | `VECTOR_ENDPOINT`, `VECTOR_PASS`, optional `QDRANT_COLLECTION` (default: `career_roles`) |
+| Neo4j AuraDB | `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD`, `AURA_INSTANCEID`, optional `NEO4J_DATABASE` and `AURA_INSTANCENAME` |
+| Qdrant Cloud | `VECTOR_ENDPOINT`, `VECTOR_PASS`, optional `collection_name` (default: `career_roles`) |
+
+`AURA_INSTANCEID` supplies the graph ID for both stores. Set `KG_ID` if existing data uses a different graph ID. `AURA_INSTANCENAME` is descriptive metadata. Existing environments can still use `KG_URI`, `KG_USER`, `KG_PASS`, and `QDRANT_COLLECTION` as fallbacks.
 
 Feature flags include `USE_LANGGRAPH`, `TRANSITION_SMOOTHING_ENABLED`, `LINK_PREDICTION_ENABLED`, and `SEQUENTIAL_RANKING_ENABLED`. The sequential flag is currently `false` pending the documented promotion gate. See `config.py` for all defaults, limits, and TES weights.
 
@@ -259,11 +261,15 @@ The known `react(set-state-in-effect)` warning in `PipelineIndicator.tsx` is pre
 # Safe: prepares and evaluates without cloud mutation.
 .\.venv\Scripts\python.exe rebuild_databases.py --dry-run
 
+# Publish a completed preparation into the dedicated stores with upserts.
+.\.venv\Scripts\python.exe rebuild_databases.py --publish-prepared --populate
+
 # Destructive: intentionally replaces both cloud stores.
 .\.venv\Scripts\python.exe rebuild_databases.py
 ```
 
 Redacted preparation and rebuild reports are written under `artifacts/cloud_rebuild/`.
+Use the same `--output-dir` for preparation and publication if you override the default. For NVIDIA Nemotron 3.5 Embed 8B, set `EMBED_MODEL=Nemotron-3.5-Embed-8B-BF16`, `EMBED_MODEL_ENDPOINT=https://integrate.api.nvidia.com/v1/embeddings`, and `EMBED_MODEL_API_KEY`. The client caps NVIDIA batches at 32 texts and paces requests at 38 per minute per process.
 
 ## GitHub Actions link-prediction training
 

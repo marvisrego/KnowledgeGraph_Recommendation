@@ -37,10 +37,10 @@ def validate_neo4j_settings(settings) -> None:
     missing = [
         name
         for name, value in (
-            ("KG_URI", settings.kg_uri),
-            ("KG_USER", settings.kg_user),
-            ("KG_PASS", settings.kg_pass),
-            ("KG_ID", settings.kg_id),
+            ("NEO4J_URI", settings.kg_uri),
+            ("NEO4J_USERNAME", settings.kg_user),
+            ("NEO4J_PASSWORD", settings.kg_pass),
+            ("AURA_INSTANCEID or KG_ID", settings.kg_id),
         )
         if not str(value or "").strip()
     ]

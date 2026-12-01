@@ -39,6 +39,29 @@ class EmbeddingRetryTests(unittest.TestCase):
         self.assertEqual(post_json.call_count, 1)
         sleep.assert_not_called()
 
+    @patch("src.embeddings_index._wait_for_nvidia_slot")
+    @patch("src.embeddings_index._post_json")
+    def test_nvidia_embeddings_use_the_expected_request_format(self, post_json, wait):
+        self.settings.embed_model = "Nemotron-3.5-Embed-8B-BF16"
+        self.settings.embed_model_endpoint = "https://integrate.api.nvidia.com/v1/embeddings"
+        post_json.side_effect = lambda url, payload, headers: {
+            "data": [
+                {"index": i, "embedding": [float(text)]}
+                for i, text in reversed(list(enumerate(payload["input"])))
+            ]
+        }
+
+        result = embed_texts([str(i) for i in range(33)], self.settings, input_type="query")
+
+        self.assertEqual(result, [[float(i)] for i in range(33)])
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual([len(call.args[1]["input"]) for call in post_json.call_args_list], [32, 1])
+        url, payload, headers = post_json.call_args.args
+        self.assertEqual(url, self.settings.embed_model_endpoint)
+        self.assertEqual(payload["model"], "nvidia/nemotron-3.5-embed-8b")
+        self.assertEqual(payload["input_type"], "query")
+        self.assertEqual(headers["Authorization"], "Bearer not-a-real-key")
+
 
 if __name__ == "__main__":
     unittest.main()

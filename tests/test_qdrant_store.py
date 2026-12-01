@@ -37,6 +37,7 @@ class _Client:
         return [self.records[item] for item in ids if item in self.records]
 
     def query_points(self, **kwargs):
+        self.last_query = kwargs
         return SimpleNamespace(
             points=[
                 SimpleNamespace(
@@ -69,6 +70,17 @@ class QdrantStoreTests(unittest.TestCase):
         result = adapter.query(query_embeddings=[[1.0, 0.0]], n_results=3)
         self.assertEqual(result["ids"], [["a"]])
         self.assertAlmostEqual(result["distances"][0][0], 0.2)
+
+    def test_adapter_reads_and_queries_a_named_dense_vector(self) -> None:
+        client = _Client()
+        client.records[qdrant_point_id("g", "a")].vector = {"dense": [1.0, 0.0]}
+        adapter = QdrantCollectionAdapter(client, "roles", "g", vector_name="dense")
+
+        fetched = adapter.get(ids=["a"], include=["embeddings"])
+        adapter.query(query_embeddings=[[1.0, 0.0]], n_results=3)
+
+        self.assertEqual(fetched["embeddings"], [[1.0, 0.0]])
+        self.assertEqual(client.last_query["using"], "dense")
 
     def test_prepared_vector_cache_requires_matching_graph_and_model(self) -> None:
         graph = nx.MultiDiGraph()

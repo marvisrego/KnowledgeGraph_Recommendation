@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config import Settings
 from evaluation.transition_metrics import evaluate_prediction_map, evaluate_transition_predictions
-from src.graph_build import add_alignment_edges, build_all, save_graph
+from src.graph_build import add_alignment_edges, build_all, load_graph, save_graph
 from src.graph_quality import improve_graph_quality
 from src.hybrid_retrieval import build_link_prediction_runtime
 from src.isco_edges import add_isco_group_edges
@@ -225,13 +225,24 @@ def prepare(settings: Settings, output_dir: Path, *, reuse_prepared_vectors: boo
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="Prepare and validate locally without cloud mutation.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Prepare and validate locally without cloud mutation.")
+    mode.add_argument(
+        "--publish-prepared",
+        action="store_true",
+        help="Publish the completed local preparation from --output-dir.",
+    )
     parser.add_argument(
         "--reuse-prepared-vectors",
         action="store_true",
         help="Reuse a locally cached vector set only when graph IDs and embedding model match.",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/cloud_rebuild"))
+    parser.add_argument(
+        "--populate",
+        action="store_true",
+        help="Upsert the prepared graph and vectors without clearing either store.",
+    )
     args = parser.parse_args()
 
     settings = Settings.from_env()
@@ -240,11 +251,28 @@ def main() -> None:
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    graph, points, preparation = prepare(
-        settings,
-        output_dir,
-        reuse_prepared_vectors=args.reuse_prepared_vectors,
-    )
+    if args.publish_prepared:
+        preparation = json.loads((output_dir / "preparation_report.json").read_text(encoding="utf-8"))
+        graph = load_graph(output_dir / "prepared_graph.gpickle")
+        points = load_prepared_vectors(
+            output_dir / "prepared_vectors.pkl",
+            graph,
+            graph_id=str(settings.kg_id),
+            embedding_model=settings.embed_model,
+        )
+        if not points or (
+            graph.number_of_nodes(), graph.number_of_edges(), len(points), points[0].vector.size
+        ) != (
+            preparation["nodes"], preparation["relationships"],
+            preparation["vectors"], preparation["vector_dimension"],
+        ):
+            raise RuntimeError("Prepared graph or vectors do not match the completed preparation")
+    else:
+        graph, points, preparation = prepare(
+            settings,
+            output_dir,
+            reuse_prepared_vectors=args.reuse_prepared_vectors,
+        )
     if args.dry_run:
         print(
             f"[rebuild] Dry run complete: {graph.number_of_nodes()} nodes, "
@@ -253,7 +281,7 @@ def main() -> None:
         )
         return
 
-    print("[rebuild] Verifying both cloud connections before destructive operations ...", flush=True)
+    print("[rebuild] Verifying both cloud connections before uploading ...", flush=True)
     neo4j_store = Neo4jGraphStore.from_settings(settings)
     try:
         qdrant_store = QdrantVectorStore.from_settings(settings)
@@ -262,8 +290,10 @@ def main() -> None:
         raise
 
     try:
-        print("[rebuild] Clearing and rebuilding the dedicated Neo4j Aura database ...", flush=True)
-        neo4j_store.clear_database()
+        if not args.populate:
+            print("[rebuild] Clearing the dedicated Neo4j Aura database ...", flush=True)
+            neo4j_store.clear_database()
+        print("[rebuild] Uploading the Neo4j Aura graph ...", flush=True)
         neo4j_store.ensure_schema()
         neo4j_upload = neo4j_store.upload_graph(graph)
         neo4j_validation = neo4j_store.validate_graph(graph)
@@ -271,11 +301,12 @@ def main() -> None:
         if reconstructed.number_of_nodes() != graph.number_of_nodes() or reconstructed.number_of_edges() != graph.number_of_edges():
             raise RuntimeError("Aura-to-NetworkX reconstruction count mismatch")
 
-        print("[rebuild] Recreating and uploading the Qdrant collection ...", flush=True)
-        qdrant_upload = qdrant_store.rebuild(points)
+        print("[rebuild] Uploading the Qdrant collection ...", flush=True)
+        qdrant_upload = qdrant_store.rebuild(points, preserve_collection=args.populate)
         qdrant_validation = qdrant_store.validate(points)
     finally:
         neo4j_store.close()
+        qdrant_store.client.close()
 
     report = {
         "completed_at": datetime.now(timezone.utc).isoformat(),
