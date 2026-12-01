@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import os
 from pathlib import Path
 from typing import Any
 from fastapi import Body, FastAPI, HTTPException, Request
@@ -50,12 +51,18 @@ def create_app():
         "sequential_ranking_error": None,
     }
     _resource_lock = threading.Lock()
+    _initialization_done = threading.Event()
     _smoother_lock = threading.Lock()
     _link_prediction_lock = threading.Lock()
     _sequential_ranking_lock = threading.Lock()
 
     def _load_resources() -> tuple:
         _start_loading()
+        # Vercel may suspend a function after its response. Keep the invocation
+        # active until this instance's initialization completes instead of
+        # relying on an unowned background thread between requests.
+        if os.getenv("VERCEL"):
+            _initialization_done.wait(timeout=240)
         return _cache["graph"], _cache["collection"]
 
     def _load_transition_smoother(G, collection):
@@ -152,6 +159,7 @@ def create_app():
             print(f"[career_kg_web] Initialization failed: {exc}", flush=True)
         finally:
             _cache["loading"] = False
+            _initialization_done.set()
 
     def _start_loading(*, retry=False):
         with _resource_lock:
@@ -159,12 +167,15 @@ def create_app():
                 return
             if _cache["ready"]:
                 return
+            _initialization_done.clear()
             _cache.update(started=True, loading=True, error=None)
             threading.Thread(target=_initialize_resources, daemon=True, name="career-initialization").start()
 
     @app.post("/api/retry")
     def retry_initialization():
         _start_loading(retry=True)
+        if os.getenv("VERCEL"):
+            _initialization_done.wait(timeout=240)
         return {"loading": _cache["loading"], "ready": _cache["ready"]}
 
     @app.get("/health")

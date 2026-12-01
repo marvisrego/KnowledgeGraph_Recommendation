@@ -74,8 +74,7 @@ static/
 /train_link_prediction_cloud.py
 /requirements-research.txt
 /requirements-training.txt
-/vercel.json
-/.vercelignore
+/render.yaml
 /src/esco_preprocessing.py
 /src/graph_build.py
 /src/graph_quality.py
