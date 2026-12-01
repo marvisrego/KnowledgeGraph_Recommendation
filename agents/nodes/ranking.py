@@ -1,4 +1,4 @@
-"""Ranking node — Cohere rerank + skill-gap ordering."""
+"""Ranking node for reranking and skill-gap ordering."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from agents.state import CareerAgentState
 
 
 def ranking_node(state: CareerAgentState, *, settings, G, **kwargs) -> dict[str, Any]:
-    """Rerank candidates via Cohere, then sort by skill-gap accessibility."""
+    """Rerank candidates, then sort by skill-gap accessibility."""
     from src.inference_pipeline import rerank_candidates
     from src.skill_gap import rank_roles_by_gap
 

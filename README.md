@@ -1,4 +1,4 @@
-﻿# Career Intelligence Platform
+# Career Intelligence Platform
 
 FastAPI career recommendation service using a Neo4j knowledge graph, Qdrant role vectors, and a React frontend.
 
@@ -11,3 +11,5 @@ The checked-in `public_react/` bundle is served by the app. `/health` checks pro
 ## Local start
 
 Install `requirements.txt`, configure the environment, and run `uvicorn app:app --host 127.0.0.1 --port 8001`.
+
+The reranker uses RERANK_API_KEY and RERANK_ENDPOINT, with RERANK_MODEL or COHERE_RERANK_MODEL. See .env.example for NVIDIA model and endpoint examples.
